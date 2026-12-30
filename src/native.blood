@@ -1,0 +1,204 @@
+namespace green
+
+priv layer Shutdown(stop: std.sync.Shared<std.sync.Atomic<u32>>, slot: std.sync.Shared<std.sync.Mutex<AgentStore>>): http.Ticker needs { std.sys.Clock, std.sys.Fs } {
+    fn on_tick(_now: u64) -> http.TickAction {
+        std.sync.Shared.with_mutex(slot, { mut store => flush_activity(mut store, false) })
+        if std.sync.Shared.with(stop, { flag => flag.load(.Acquire) }) == 0 { .Continue } else { .Stop }
+    }
+}
+
+priv fn agent_scope(home: Home, id: Identity) -> Option<Home> {
+    let p = id.grant
+    let options = scope_for(Agent { name: p.name.clone(), preset: p.preset.clone(), exclude: .Some(p.exclude.clone()) }, true) ?? return .None
+    .Some(Home { native: true, base: home.base.clone(), secret: home.secret.clone(), agent_name: p.name.clone(),
+        preset: p.preset.clone(), confirm_controls: p.confirm_controls ?? false, options })
+}
+
+priv fn finish(mut rt: Runtime, r: Review, move result: mcp.Tool.Result) -> Option<str> {
+    for i in 0..rt.clients.len() {
+        if rt.clients[i].owner != r.digest || rt.clients[i].id != r.sid { continue }
+        let _ = rt.clients[i].session.reply_tool(r.held.call.id, move result)
+        let frames = rt.clients[i].session.take_outbound()
+        let frame = frames.pop() ?? return .None
+        return .Some(frame.bytes.into_str_lossy())
+    }
+    .None
+}
+
+priv fn resume_action(home: Home, book: Directory, r: Review) -> mcp.Tool.Result
+    needs { http.Client, Socket, std.sys.Clock, std.sys.Random, std.sys.Fs } {
+    let id = resolve_agent(book, r.digest) ?? return mcp.Tool.Result.error("Agent revoked")
+    if r.answer != .Some(true) || id.revision != r.revision || std.sys.Clock.now() >= r.expires {
+        return mcp.Tool.Result.error("Approval denied, cancelled or expired. No protected write executed.")
+    }
+    let scoped = agent_scope(home, id) ?? return mcp.Tool.Result.error("Permissions changed")
+    scoped.resuming = true
+    scoped.review_deadline = r.expires
+    scoped.approved = .Some(r.held.action.clone())
+    let ignored: Option<Proposal> = .None
+    let fresh = Cache {}
+    run(r.held.call, scoped, mut fresh, mut ignored)
+}
+
+priv fn sid_active(rt: Runtime, sid: str, digest: str) -> bool {
+    for c in rt.clients { if c.id == sid && c.owner == digest { return true } }
+    false
+}
+
+priv fn defer_write(mut rt: Runtime, mut queue: Reviews, key: u64, digest: str, sid: str, id: Identity, move held: HeldCall) -> http.Outcome
+    needs { std.sys.Clock, std.sys.Random } {
+    let timeout = id.grant.timeout ?? 60
+    let version = ""
+    for c in rt.clients { if c.id == sid && c.owner == digest { version = c.form.clone() } }
+    let route = route_review(held.action.risk, id.grant.approval ?? "auto", version)
+    let identifier = std.enc.hex_str(std.sys.Random.bytes(16) ?? [])
+    let r = Review { connection: key, agent_id: id.id.clone(), digest: digest.clone(), revision: id.revision, sid: sid.clone(),
+        id: identifier, name: id.grant.name.clone(), expires: std.sys.Clock.now() + timeout * 1_000_000_000,
+        timeout, form: route.clone() ?? "", held }
+    let allowed = route.is_some() && r.id.len() == 32 && queue.items.len() < 8 && !sid.is_empty()
+    for other in queue.items { if other.digest == digest { allowed = false } }
+    if !allowed {
+        let text = finish(mut rt, r, mcp.Tool.Result.error("Approval unavailable or already pending. No protected write executed.")) ?? return .Abort
+        return .Reply(http.Response.ok(move text).with_content_type("application/json"))
+    }
+    let mime = if r.form.is_empty() { "application/json" } else { "text/event-stream" }
+    let head = http.ResponseHead.ok().with_content_type(mime) ?? return .Abort
+    let safe = head.with_header("Cache-Control","no-store") ?? return .Abort
+    queue.items.push(move r)
+    .Pull { head: move safe, flight: http.FlightId.new(key) }
+}
+
+// Only used at capacity. Some clients drop HTTP without sending DELETE.
+// Preserve outstanding decisions and the last session of every other agent.
+priv fn reusable_slot(clients: Vec<Client>, digest: str, queue: Reviews, book: Directory) -> Option<u64> {
+    let own: Option<u64> = .None
+    let duplicate: Option<u64> = .None
+    let oldest = std.u64.MAX
+    let spare = std.u64.MAX
+    for i in 0..clients.len() {
+        let client = clients[i]
+        let pending = for r in queue.items { if r.sid == client.id { break true } } else { false }
+        if pending { continue }
+        if client.owner == digest {
+            if client.used < oldest { own = .Some(i); oldest = client.used }
+            continue
+        }
+        let active = for entry in book.agents { if entry.digest == client.owner { break true } } else { false }
+        if !active { return .Some(i) }
+        if client.used >= spare { continue }
+        for j in 0..clients.len() {
+            if i != j && clients[j].owner == client.owner {
+                duplicate = .Some(i)
+                spare = client.used
+                break
+            }
+        }
+    }
+    if own.is_some() { return own }
+    duplicate
+}
+
+priv fn handle_native(mut rt: Runtime, home: Home, tools: mcp.Catalog, slot: std.sync.Shared<std.sync.Mutex<AgentStore>>,
+    reviews: std.sync.Shared<std.sync.Mutex<Reviews>>, key: u64, req: http.Request) -> http.Outcome
+    needs { http.Client, Socket, std.sys.Clock, std.sys.Random, std.sys.Fs } {
+    if http.unmatched_response(req) is .Some(res) { return .Reply(move res) }
+    if req.route_id() == 0 { return .Reply(http.Response.ok("ok").with_header("Cache-Control", "no-store")) }
+    if req.header("Origin").is_some() { return .Reply(http.Response.status(403)) }
+    if duplicate_header(req,"Authorization") || duplicate_header(req,"Mcp-Session-Id") { return .Reply(http.Response.status(400)) }
+    let token = req.bearer() ?? return .Reply(http.Response.status(401))
+    let digest = digest_of(token) ?? return .Reply(http.Response.status(401))
+    let sid = req.header("Mcp-Session-Id") ?? ""
+    let id = std.sync.Shared.with_mutex(slot, { book => resolve_agent(book.data, digest) }) ?? return .Reply(http.Response.status(401))
+    let scoped = agent_scope(home, id) ?? return .Reply(http.Response.status(401))
+    if req.route_id() == 1 {
+        let media = (req.header("Content-Type") ?? "").split(";").get(0) ?? ""
+        if !std.text.eq_ignore_ascii_case(media.trim(), "application/json") { return .Reply(http.Response.status(415)) }
+        let reply = std.sync.Shared.with_mutex(reviews, { mut q => elicitation(mut q, req, digest, sid, std.sys.Clock.now()) })
+        if reply is .Some(code) { return .Reply(http.Response.status(code)) }
+    }
+    let replacement: Option<u64> = .None
+    if sid.is_empty() && rt.clients.len() >= SESSION_LIMIT {
+        replacement = std.sync.Shared.with_mutex(reviews, { queue =>
+            std.sync.Shared.with_mutex(slot, { store => reusable_slot(rt.clients, digest, queue, store.data) })
+        })
+    }
+    let answer = handle_rpc(digest, "$digest/${id.revision}", req, scoped, tools, mut rt, replacement)
+    if sid.is_empty() && answer.status == 200 && answer.headers.contains("Mcp-Session-Id:") && !rt.clients.is_empty() {
+        let last = rt.clients.len() - 1
+        rt.clients[last].form = form_version(req.body_bytes())
+    }
+    if req.route_id() == 2 || rt.dispatch.cancelled.is_some() {
+        std.sync.Shared.with_mutex(reviews, { mut q =>
+            for i in 0..q.items.len() {
+                if q.items[i].digest == digest && q.items[i].sid == sid &&
+                   (req.route_id() == 2 || rt.dispatch.cancelled == .Some(q.items[i].held.call.id)) {
+                    q.items[i].answer = .Some(false)
+                }
+            }
+        })
+    }
+    if std.Option.take(mut rt.dispatch.held) is .Some(held) {
+        return std.sync.Shared.with_mutex(reviews, { mut q => defer_write(mut rt, mut q, key, digest, sid, id, move held) })
+    }
+    let action = activity_name(req, rt.dispatch)
+    let outcome = if answer.status >= 400 || rt.dispatch.failed { "failed" } else { "ok" }
+    std.sync.Shared.with_mutex(slot, { mut store => record(mut store, digest, action, outcome) })
+    .Reply(move answer)
+}
+
+layer Native(home: Home, tools: mcp.Catalog, slot: std.sync.Shared<std.sync.Mutex<AgentStore>>,
+    reviews: std.sync.Shared<std.sync.Mutex<Reviews>>): http.Exchange needs { http.Client, Socket, std.sys.Clock, std.sys.Random, std.sys.Fs } {
+    let runtime: std.sync.Shared<std.sync.Mutex<Runtime>> = std.sync.Shared.new_mutex<Runtime>(Runtime {})
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(.Get, "/health", 0)?
+        b.add(.Post, "/mcp", 1)?
+        b.add(.Delete, "/mcp", 2)?
+    }
+    fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        std.sync.Shared.with_mutex(runtime, { mut rt => handle_native(mut rt, home, tools, slot, reviews, meta.conn_id.raw(), req) })
+    }
+    fn pull(_meta: http.RequestMeta, flight: http.FlightId, mut out: std.bytes.Bytes) -> http.PullStep {
+        let key = flight.raw()
+        let next = std.sync.Shared.with_mutex(reviews, { mut queue =>
+            std.sync.Shared.with_mutex(slot, { book => progress(mut queue, book.data, key, std.sys.Clock.now()) })
+        })
+        let item = match move next {
+            .Wait => return .Wait,
+            .Missing => return .Abort,
+            .Prompt(line) => { out.push_str(line); return .More },
+            .Notify(message) => {
+                let _ = notification(home, "create", message)
+                return .Wait
+            },
+            .Ready(r) => move r,
+        }
+        defer dismiss(home, item)
+        let result = std.sync.Shared.with_mutex(runtime, { mut rt =>
+            if !sid_active(rt, item.sid, item.digest) {
+                std.sync.Shared.with_mutex(slot, { mut store => record(mut store, item.agent_id, "review", "cancelled", true) })
+                return Option.None
+            }
+            let reply = std.sync.Shared.with_mutex(slot, { mut store =>
+                let result = resume_action(home, store.data, item)
+                let outcome = if result.status == .Ok { "ok" }
+                    else if std.sys.Clock.now() >= item.expires { "expired" }
+                    else if item.answer == .Some(false) { "denied" } else { "failed" }
+                record(mut store, item.agent_id, "review", outcome, true)
+                move result
+            })
+            rt.cache.expires = 0
+            finish(mut rt, item, move reply)
+        }) ?? return .Abort
+        if !item.form.is_empty() { out.push_str("data: ") }
+        out.push_str(result)
+        if !item.form.is_empty() { out.push_str("\n\n") }
+        .Done
+    }
+    fn on_close(meta: http.RequestMeta, _reason: http.StreamCloseReason) {
+        if std.sync.Shared.with_mutex(reviews, { mut q => take_review(mut q,meta.conn_id.raw()) }) is .Some(r) {
+            std.sync.Shared.with_mutex(slot, { mut store => record(mut store, r.agent_id, "review", "cancelled", true) })
+            dismiss(home, r)
+            let _ = std.sync.Shared.with_mutex(runtime, { mut rt => finish(mut rt,r,mcp.Tool.Result.error("Disconnected")) })
+        }
+    }
+}

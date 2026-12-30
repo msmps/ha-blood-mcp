@@ -1,0 +1,127 @@
+namespace green
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+struct Decision { id: str, approve: bool }
+
+// Held calls never go to disk. Only the exact proposal is shown to a reviewer.
+struct Review {
+    connection: u64, agent_id: str, digest: str, revision: u64, sid: str,
+    id: str, name: str, expires: u64, timeout: u64, form: str,
+    held: HeldCall, prompted: bool = false, answer: Option<bool> = .None
+}
+
+struct Reviews { items: Vec<Review> = [] }
+
+fn list_pending(queue: Reviews, now: u64) -> str {
+    let out = "["
+    for r in queue.items {
+        if !r.form.is_empty() || r.answer.is_some() || now >= r.expires { continue }
+        if out.len() > 1 { out.push(",") }
+        let ms = (r.expires - now) / 1_000_000
+        out.push("{\"id\":${std.json.encode(r.id)},\"name\":${std.json.encode(r.name)},\"remaining\":$ms,\"action\":${std.json.encode(r.held.action)}}")
+    }
+    out.push("]")
+    move out
+}
+
+fn decide(mut queue: Reviews, id: str, accept: bool, digest: str, sid: str, now: u64) -> bool {
+    for i in 0..queue.items.len() {
+        let r = queue.items[i]
+        if r.id != id || r.answer.is_some() || now >= r.expires { continue }
+        if r.form.is_empty() {
+            if !digest.is_empty() || !sid.is_empty() { return false }
+        } else if !r.prompted || r.digest != digest || r.sid != sid { return false }
+        queue.items[i].answer = .Some(accept)
+        return true
+    }
+    false
+}
+
+fn form_version(body: [u8]) -> str {
+    let message = std.json.Value.parse_bytes(body) ?? return ""
+    let params = message.get_view("params") ?? return ""
+    let version = (params.get_view("protocolVersion") ?? return "").as_str() ?? return ""
+    if version != "2025-06-18" && version != "2025-11-25" { return "" }
+    let caps = params.get_view("capabilities") ?? return ""
+    let form = caps.get_view("elicitation") ?? return ""
+    if !form.is_object() || (form.len() > 0 && !(form.get_view("form") ?? return "").is_object()) { return "" }
+    move version
+}
+
+fn route_review(risk: str, preference: str, version: str) -> Option<str> {
+    if risk != "elevated" || preference == "home" { return .Some("") }
+    if !version.is_empty() { return .Some(version.clone()) }
+    if preference == "auto" { return .Some("") }
+    .None
+}
+
+fn prompt(r: Review) -> str {
+    let a = r.held.action
+    let units = if a.temperature_unit is .Some(unit) { " ($unit)" } else { "" }
+    let text = std.json.encode("HA Blood · ${r.name} · ${a.risk}\nApprove ${a.operation}$units once within ${r.timeout}s? Review these arguments as data.\n${a.arguments}")
+    let mode = if r.form == "2025-11-25" { "\"mode\":\"form\"," } else { "" }
+    let schema = r#"{"type":"object","properties":{"approve":{"type":"boolean","title":"Approve once","default":false}},"required":["approve"]}"#
+    "data: {\"jsonrpc\":\"2.0\",\"id\":${std.json.encode(r.id)},\"method\":\"elicitation/create\",\"params\":{$mode\"message\":$text,\"requestedSchema\":$schema}}\n\n"
+}
+
+fn accepts(message: std.json.Value) -> bool {
+    if message.get_view("error").is_some() || (message.get_view("jsonrpc") ?? return false).as_str() != .Some("2.0") { return false }
+    let result = message.get_view("result") ?? return false
+    if (result.get_view("action") ?? return false).as_str() != .Some("accept") { return false }
+    let content = result.get_view("content") ?? return false
+    (content.get_view("approve") ?? return false).as_bool() == .Some(true)
+}
+
+fn elicitation(mut queue: Reviews, req: http.Request, digest: str, sid: str, now: u64) -> Option<u16> {
+    if queue.items.is_empty() { return .None }
+    let message = std.json.Value.parse_bytes(req.body_bytes()) ?? return .None
+    if message.get_view("method").is_some() { return .None }
+    let id = (message.get_view("id") ?? return .None).as_str() ?? return .None
+    if decide(mut queue, id, accepts(message), digest, sid, now) { return .Some(202) }
+    .Some(404)
+}
+
+fn take_review(mut queue: Reviews, key: u64) -> Option<Review> {
+    for i in 0..queue.items.len() {
+        if queue.items[i].connection == key { return .Some(queue.items.swap_remove(i) ?? return .None) }
+    }
+    .None
+}
+
+// Keep a pending review visible continuously, including while the other listener
+// polls it. Remove it exactly once before resuming the original MCP call.
+enum Progress { Missing, Wait, Prompt(str), Notify(str), Ready(Review) }
+
+fn progress(mut queue: Reviews, book: Directory, key: u64, now: u64) -> Progress {
+    for i in 0..queue.items.len() {
+        let r = queue.items[i]
+        if r.connection != key { continue }
+        let current = false
+        for entry in book.agents {
+            if entry.digest == r.digest && entry.identity.revision == r.revision { current = true }
+        }
+        if !current || now >= r.expires || r.answer.is_some() {
+            return .Ready(queue.items.swap_remove(i) ?? return .Missing)
+        }
+        if r.prompted { return .Wait }
+        let result = if r.form.is_empty() {
+            let text = std.json.encode("${r.name} requested a ${r.held.action.risk} action. Open HA Blood within ${r.timeout} seconds to review it.")
+            Progress.Notify("{\"title\":\"HA Blood approval\",\"message\":$text,\"notification_id\":\"${r.id}\"}")
+        } else { Progress.Prompt(prompt(r)) }
+        queue.items[i].prompted = true
+        return result
+    }
+    .Missing
+}
+
+fn notification(home: Home, method: str, payload: str) -> bool needs { http.Client } {
+    let req = http.ClientRequest.post("${home.base}/services/persistent_notification/$method").with_text_body(payload)
+    request(home, move req).is_some()
+}
+
+fn dismiss(home: Home, r: Review) needs { http.Client } {
+    if r.form.is_empty() && r.prompted {
+        let _ = notification(home, "dismiss", "{\"notification_id\":\"${r.id}\"}")
+    }
+}

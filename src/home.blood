@@ -1,0 +1,292 @@
+namespace green
+
+@derive(std.Json)
+struct Options {
+    exclude: Option<Vec<str>> = .None
+    read: Vec<str>
+    control: Vec<str>
+    allow: Option<Vec<str>> = .None
+}
+
+// Exclusion patterns may identify sensitive devices. Only the admin panel sees them.
+@derive(std.Json)
+struct GrantSummary {
+    read: Vec<str>
+    control: Vec<str>
+    allow: Option<Vec<str>>
+    has_exclusions: bool
+}
+
+@derive(std.Json)
+struct State { entity_id: str, state: str, attributes: Option<Attributes> = .None }
+
+// Only the name survives decoding. Json tolerates integrations that omit it
+// or send a non-string value.
+@derive(std.Json)
+struct Attributes { friendly_name: Option<std.json.Value> = .None }
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+struct Program { code: str }
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+struct Action { entity_id: str, power: str }
+
+@derive(std.Json)
+struct Target { entity_id: str }
+
+struct Home { review_deadline: u64 = std.u64.MAX, native: bool = false, approved: Option<Proposal> = .None, fahrenheit: bool = false, agent_name: str = "", preset: str = "", confirm_controls: bool = false, base: str, secret: str, options: Options, supervisor: bool = false, ticket: str = "", resuming: bool = false }
+// Runtime resets this cache on every change of principal or effective policy.
+// Only the static SDK is compiled once. Each invocation gets a new keyed VM.
+struct Cache { sdk: Option<lua.Chunk> = .None, expires: u64 = 0, rows: Vec<State> = [] }
+
+fn visible(id: str, rules: Vec<str>) -> bool {
+    for rule in rules {
+        if rule == "*" || rule == id { return true }
+        if (try std.text.strip_suffix(rule, ".*")) is .Ok(domain) && id.starts_with("$domain.") { return true }
+    }
+    false
+}
+
+fn excluded(id: str, options: Options) -> bool {
+    if options.exclude is .Some(rules) { return visible(id, rules) }
+    false
+}
+
+fn entity_id(id: str) -> bool {
+    if !key_part(id) || std.text.ascii_lower_str(id) != id || id.ends_with(".") || id.contains("-") { return false }
+    id.split(".").len() == 2
+}
+
+fn writable(id: str, rules: Vec<str>) -> bool {
+    if !id.starts_with("light.") && !id.starts_with("switch.") && !id.starts_with("fan.") { return false }
+    entity_id(id) && visible(id, rules)
+}
+
+fn core_response(home: Home, move req: http.ClientRequest) -> Option<http.ClientResponse> needs { http.Client } {
+    let auth = req.with_timeout(http.ClientTimeout { total_ms: 3000 })
+        .with_max_response_bytes(8_388_608)
+        .with_options(http.RequestOptions { headers: [
+            ("Authorization", "Bearer ${home.secret}"), ("Content-Type", "application/json"),
+        ] }) ?? return .None
+    .Some(http.Client.execute(auth) ?? return .None)
+}
+
+fn request(home: Home, move req: http.ClientRequest) -> Option<http.ClientResponse> needs { http.Client } {
+    let response = core_response(home, move req) ?? return .None
+    if !response.is_ok() { return .None }
+    .Some(move response)
+}
+
+fn refresh(home: Home, mut cache: Cache) -> bool needs { http.Client, std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    if now < cache.expires { return true }
+    let response = request(home, http.ClientRequest.get("${home.base}/states")) ?? return false
+    let rows = response.json<Vec<State>>() ?? return false
+    rows.retain({ row => visible(row.entity_id, home.options.read) && !excluded(row.entity_id, home.options) })
+    for i in 0..rows.len() {
+        if credential_link(rows[i].state) { rows[i].state = "[redacted]" }
+    }
+    cache.rows = move rows
+    cache.expires = now + 1_000_000_000
+    true
+}
+
+// Lowercased for search. Credential-like names are never searchable.
+fn friendly_name(row: State) -> Option<str> {
+    let attributes = match row.attributes { .Some(value) => value, .None => return .None }
+    let value = match attributes.friendly_name { .Some(value) => value, .None => return .None }
+    let name = match value.as_str() { .Some(text) => text, .None => return .None }
+    if credential_link(name) { return .None }
+    .Some(std.text.ascii_lower_str(name))
+}
+
+fn fresh_vm(rows: Vec<State>, key: std.crypto.SipKey, sdk: lua.Chunk) -> lua.Vm fails { lua.Error } {
+    let vm = lua.Vm.with_hash_key(key, sdk_limits())?
+    let entries: Vec<lua.Entry> = []
+    let names: Vec<lua.Entry> = []
+    for row in rows {
+        entries.push(lua.Entry { key: lua.Value.from_str(row.entity_id), value: lua.Value.from_str(row.state) })
+        if friendly_name(row) is .Some(name) {
+            names.push(lua.Entry { key: lua.Value.from_str(row.entity_id), value: lua.Value.from_str(name) })
+        }
+    }
+    vm.set_global("states", .Table(move entries))?
+    vm.set_global("_names", .Table(move names))?
+    vm.register_fn("_request")?
+    let _ = vm.run(sdk)?
+    vm
+}
+
+fn sdk_limits() -> lua.Limits {
+    lua.Limits {
+        max_steps: 500_000, max_depth: 48, max_tables: 8192, max_mem_bytes: 8_388_608,
+    }
+}
+
+fn compile_sdk(options: Options) -> lua.Chunk fails { lua.Error } {
+    // Only static registry names become code. Credentials and HA data never do.
+    let sdk = "ha={entities={}}\n"
+    sdk.push("function ha.entities.get(o) return states[o.entity_id] end\n")
+    sdk.push("function ha.entities.overview() local t={} for id in pairs(states) do local d=id:match('^([^.]+)') if d then t[d]=(t[d] or 0)+1 end end return t end\n")
+    // The list closure keeps the name index private to the SDK.
+    sdk.push("local names=_names _names=nil\n")
+    // Resolve registry membership only for area filters. Each call uses the normal grant checks.
+    sdk.push("local function in_area(area) if not ha.areas or not ha.areas.list or not ha.devices or not ha.devices.list or not ha.registry or not ha.registry.list then error('Area search requires areas.list, devices.list and registry.list') end\n")
+    sdk.push("local id,devices,ids=nil,{},{} for _,a in ipairs(ha.areas.list()) do if a.area_id==area then id=area break elseif string.lower(a.name)==string.lower(area) then id=a.area_id end end if not id then return ids end\n")
+    sdk.push("for _,d in ipairs(ha.devices.list()) do if d.area_id==id then devices[d.id]=true end end for _,e in ipairs(ha.registry.list()) do if e.area_id==id or (not e.area_id and e.device_id and devices[e.device_id]) then ids[e.entity_id]=true end end return ids end\n")
+    // Matches labels set on the entity itself, not on its device or area.
+    sdk.push("local function labelled(label) if not ha.labels or not ha.labels.list or not ha.registry or not ha.registry.list then error('Label search requires labels.list and registry.list') end\n")
+    sdk.push("local id,ids=nil,{} for _,l in ipairs(ha.labels.list()) do if l.label_id==label then id=label break elseif string.lower(l.name)==string.lower(label) then id=l.label_id end end if not id then return ids end\n")
+    sdk.push("for _,e in ipairs(ha.registry.list()) do for _,v in ipairs(e.labels or {}) do if v==id then ids[e.entity_id]=true end end end return ids end\n")
+    sdk.push("function ha.entities.list(o) o=o or {} local ids=o.area and in_area(o.area) local tagged=o.label and labelled(o.label) local query=o.query and string.lower(o.query) local t={} for id,v in pairs(states) do if (not ids or ids[id]) and (not tagged or tagged[id]) and (not o.domain or id:match('^([^.]+)')==o.domain) and (not o.state or v==o.state) and (not o.query or id:find(o.query,1,true) or (names[id] and names[id]:find(query,1,true))) then t[#t+1]={id=id,state=v} end end table.sort(t,function(a,b) return a.id<b.id end) return t end\n")
+    // State-only agents need no remote SDK bindings.
+    if !options.control.is_empty() || (options.allow is .Some(names) && !names.is_empty()) {
+        sdk.push("local function bind(n) return function(o) return _request(n,o or {}) end end\n")
+        let groups: Vec<str> = ["entities"]
+        for item in registry() {
+            if item.method == .Local || !permitted(item, options) { continue }
+            let group = item.name.split(".").get(0) ?? fail lua.Error.host("Invalid registry")
+            if !contains_name(groups, group) {
+                sdk.push("ha.$group={}\n")
+                groups.push(group.clone())
+            }
+            sdk.push("ha.${item.name}=bind('${item.name}')\n")
+        }
+    }
+    lua.compile(sdk, sdk_limits())?
+}
+
+fn output(result: lua.Value) -> str fails { lua.Error } {
+    let text = match result {
+        .Nil => "nil",
+        .Bool(b) => "$b",
+        .Num(n) => "$n",
+        .Str(_) => result.to_str() ?? fail lua.Error.host("Return UTF-8"),
+        .Table(_) => json_of(result)?,
+        _ => fail lua.Error.host("Return a scalar or JSON table"),
+    }
+    if text.len() > 16384 { fail lua.Error.host("Result exceeds 16 KiB. Project fewer fields.") }
+    text
+}
+
+priv fn quoted_id(value: str) -> bool {
+    for quote in ["'", "\""] {
+        if !value.starts_with(quote) { continue }
+        let rest = std.text.strip_prefix(value, quote) ?? return false
+        let id = std.text.strip_suffix(rest, quote) ?? return false
+        return key_part(id)
+    }
+    false
+}
+
+// Only skip the snapshot for a whole remote read, optionally preceded by a
+// single literal binding. Execute the original Lua with the usual SDK grants.
+fn independent_read(code: str) -> bool {
+    let source = code.trim()
+    let binding = ""
+    let call = if source.starts_with("local ") {
+        let body = std.text.strip_prefix(source, "local ") ?? return false
+        let parts = body.split("return ha.")
+        if parts.len() != 2 { return false }
+        let assignment = parts[0].trim()
+        let pair = (std.text.strip_suffix(assignment, ";") ?? assignment).split("=")
+        if pair.len() != 2 || !quoted_id(pair[1].trim()) { return false }
+        binding = pair[0].trim()
+        if !key_part(binding) || binding.contains(".") || binding.contains("-") || binding == "ha" { return false }
+        parts[1].clone()
+    } else { std.text.strip_prefix(source, "return ha.") ?? return false }
+    for item in registry(call) {
+        if !call.starts_with(item.name) || item.method == .Local || !is_read(item) { continue }
+        let args = std.text.strip_prefix(call, item.name) ?? return false
+        // A dotted field path reads only the returned value. Reject indexing,
+        // operators and extra calls, which can evaluate arbitrary Lua.
+        if !args.ends_with(")") && !args.ends_with("}") {
+            let end = if args.starts_with("(") { ")" } else { "}" }
+            let parts = args.split(end)
+            if parts.len() != 2 { return false }
+            let path = std.text.strip_prefix(parts[1], ".") ?? return false
+            if !key_part(path) || path.contains("-") || path.ends_with(".") { return false }
+            args = parts[0].clone()
+            args.push(end)
+        }
+        if args.starts_with("({") && args.ends_with("})") {
+            let inner = std.text.strip_prefix(args, "(") ?? return false
+            args = std.text.strip_suffix(inner, ")") ?? return false
+        }
+        if args == "()" || args == "{}" { return binding.is_empty() }
+        if !args.starts_with("{") { continue }
+        let body = std.text.strip_prefix(args, "{") ?? return false
+        let fields = std.text.strip_suffix(body, "}") ?? return false
+        let dashboard = item.name == "dashboards.get" || item.name == "dashboards.backups"
+        if binding.is_empty() && (dashboard || item.name == "energy.get") && fields == "versioned=true" { return true }
+        if (item.method == .Fetch || dashboard) && fields.ends_with(",versioned=true") {
+            fields = std.text.strip_suffix(fields, ",versioned=true") ?? return false
+        }
+        let pair = fields.split("=")
+        if pair.len() != 2 { return false }
+        let field = pair[0].trim()
+        if field != "id" && field != "entity_id" && !(dashboard && field == "url_path") { return false }
+        let value = pair[1].trim()
+        return if binding.is_empty() { quoted_id(value) } else { value == binding }
+    }
+    false
+}
+
+fn run(call: mcp.Tool.Call, home: Home, mut cache: Cache, mut review: Option<Proposal>) -> mcp.Tool.Result
+    needs { http.Client, Socket, std.sys.Clock, std.sys.Random, std.sys.Fs } {
+    if call.name == "search" {
+        let args = call.decode<Search>() ?? return mcp.Tool.Result.error("Expected query")
+        if std.text.eq_ignore_ascii_case(args.query.trim(), "access") {
+            let label = home.preset.clone()
+            if label == "administrator" && home.options.exclude is .Some(rules) && !rules.is_empty() { label = "restricted control" }
+            let summary = GrantSummary {
+                read: home.options.read.clone(), control: home.options.control.clone(),
+                allow: home.options.allow.clone(),
+                has_exclusions: home.options.exclude is .Some(hidden) && !hidden.is_empty(),
+            }
+            return mcp.Tool.Result.text("Agent: ${home.agent_name} (preset: $label). Effective grants: ${std.json.encode(summary)}")
+        }
+        return mcp.Tool.Result.text(discover(args.query, home.options))
+    }
+    if call.name != "execute" { return mcp.Tool.Result.error("Unknown tool") }
+    let args = call.decode<Program>() ?? return mcp.Tool.Result.error("Expected code")
+    if args.code.len() > 8192 { return mcp.Tool.Result.error("Code exceeds 8192 bytes") }
+    let independent = independent_read(args.code)
+    if !independent && !refresh(home, mut cache) { return mcp.Tool.Result.error("Cannot load Home Assistant states") }
+    let key = std.crypto.SipKey.random() ?? return mcp.Tool.Result.error("Entropy unavailable")
+    if cache.sdk.is_none() {
+        cache.sdk = .Some(compile_sdk(home.options) ?? return mcp.Tool.Result.error("Cannot compile SDK"))
+    }
+    let vm = match cache.sdk {
+        .Some(sdk) => {
+            if independent { fresh_vm([], key, sdk) ?? return mcp.Tool.Result.error("Cannot initialise SDK") }
+            else { fresh_vm(cache.rows, key, sdk) ?? return mcp.Tool.Result.error("Cannot initialise SDK") }
+        }
+        .None => return mcp.Tool.Result.error("SDK unavailable"),
+    }
+    let budget = std.sync.Shared.new_mutex<Budget>(Budget { deadline: std.sys.Clock.now() + 5_000_000_000 })
+    defer std.sync.Shared.release_mutex(move budget)
+    let outcome = provide { Sdk(home, budget) } { try { output(vm.eval_with_host(args.code)?)? } }
+    if std.sync.Shared.with_mutex(budget, { b => b.dirty }) { cache.expires = 0 }
+    if home.native {
+        review = std.sync.Shared.with_mutex(budget, { b => b.proposal.clone() })
+        if home.resuming && !std.sync.Shared.with_mutex(budget, { b => b.consumed }) {
+            return mcp.Tool.Result.error("Approved action no longer matches. No write executed.")
+        }
+    }
+    match outcome {
+        .Ok(text) => {
+            let result = mcp.Tool.Result.text(move text)
+            if std.sync.Shared.with_mutex(budget, { b => b.picture.clone() }) is .Some(image) {
+                result.content.push(move image)
+            }
+            return result
+        }
+        .Err(err) => {
+            if err.kind is .Host && err.message.len() < 160 { return mcp.Tool.Result.error(err.message.clone()) }
+            mcp.Tool.Result.error("Lua ${err.kind}. Check search results, arguments and resource limits.")
+        }
+    }
+}

@@ -1,0 +1,43 @@
+# Supervisor rewrites this top-level name to the installed app ID.
+profile ha_blood flags=(attach_disconnected,mediate_deleted) {
+  # Prepare the private directory, then leave the shell behind.
+  signal (receive),
+  capability chown,
+  capability fowner,
+  capability dac_override,
+  /start.sh rix,
+  /{,usr/}bin/{sh,dash,install} rix,
+  /{,usr/}bin/setpriv rCx -> service,
+  /{,usr/}lib{,64}/** mr,
+  /etc/{ld.so.cache,ld.so.preload,passwd,group,nsswitch.conf} r,
+  /usr/share/locale/** r,
+  /proc/filesystems r,
+  /sys/fs/selinux/** r,
+  /dev/null rw,
+  / r,
+  /data/ r,
+  /data/private/ rw,
+
+  profile service flags=(attach_disconnected,mediate_deleted) {
+    # setpriv drops to UID/GID 10001 with no_new_privs before exec.
+    capability setuid,
+    capability setgid,
+    signal (receive),
+    signal (send),
+    /{,usr/}bin/setpriv mr,
+    /server mrix,
+    /{,usr/}lib{,64}/** mr,
+    /etc/{ld.so.cache,ld.so.preload,passwd,group,nsswitch.conf,host.conf,hosts,resolv.conf,gai.conf,localtime,services} r,
+    /usr/share/{locale,zoneinfo}/** r,
+    /proc/sys/kernel/cap_last_cap r,
+    /proc/{self,[0-9]*}/{stat,status,maps,auxv} r,
+    /sys/devices/system/cpu/{online,possible} r,
+    /dev/{null,urandom,random} r,
+    /panel.html r,
+    /data/ r,
+    /data/private/ rw,
+    owner /data/private/* rw,
+    network inet stream,
+    network inet dgram,
+  }
+}

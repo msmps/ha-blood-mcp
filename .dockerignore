@@ -1,0 +1,7 @@
+*
+!package.blood
+!package.lock
+!workspace.blood
+!src/
+!src/*.blood
+!install-blood.sh

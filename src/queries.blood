@@ -1,0 +1,177 @@
+namespace green
+
+// Optional arguments for history.get and logs.get. Without them both keep
+// their earlier requests and results.
+
+priv fn only_keys(args: std.json.Value, names: Vec<str>) fails { lua.Error } {
+    match args {
+        .Object { keys, values } => {
+            for i in 0..keys.len() {
+                if !contains_name(names, keys.get(i)) { fail lua.Error.host("Unexpected argument") }
+            }
+        }
+        _ => fail lua.Error.host("Expected arguments"),
+    }
+}
+
+priv fn date_error() -> lua.Error {
+    lua.Error.host("Expected YYYY-MM-DDTHH:MM:SS with Z or +HH:MM")
+}
+
+// The caller has verified that every byte in the range is an ASCII digit.
+priv fn number(text: str, start: u64, end: u64) -> u64 {
+    let digits = "0123456789"
+    let n: u64 = 0
+    for i in start..end { n = n * 10 + (digits.find_from(text[i..i + 1].clone(), 0) ?? 0) }
+    n
+}
+
+// Seconds on a common UTC scale, only meaningful for comparing two instants.
+// A time zone is required because Core would otherwise guess one.
+priv fn instant(text: str) -> u64 fails { lua.Error } {
+    if text.len() != 20 && text.len() != 25 { fail date_error() }
+    for i in 0..text.len() {
+        let b = std.text.byte(text, i)
+        let valid = if i == 4 || i == 7 { b == 45 } // -
+            else if i == 10 { b == 84 } // T
+            else if i == 13 || i == 16 || i == 22 { b == 58 } // :
+            else if i == 19 { if text.len() == 20 { b == 90 } else { b == 43 || b == 45 } } // Z + -
+            else { std.text.is_ascii_digit(b) }
+        if !valid { fail date_error() }
+    }
+    let year = number(text, 0, 4)
+    let month = number(text, 5, 7)
+    let day = number(text, 8, 10)
+    let hour = number(text, 11, 13)
+    let minute = number(text, 14, 16)
+    let second = number(text, 17, 19)
+    if year < 1970 || month < 1 || month > 12 || hour > 23 || minute > 59 || second > 59 { fail date_error() }
+    let leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0)
+    let length: u64 = if month == 2 { if leap { 29 } else { 28 } }
+        else if month == 4 || month == 6 || month == 9 || month == 11 { 30 }
+        else { 31 }
+    if day < 1 || day > length { fail date_error() }
+    // Days from the civil calendar, counting years from March.
+    let y = if month <= 2 { year - 1 } else { year }
+    let shifted = (month + 9) % 12
+    let days = y * 365 + y / 4 - y / 100 + y / 400 + (153 * shifted + 2) / 5 + day - 1
+    let seconds = days * 86400 + hour * 3600 + minute * 60 + second
+    if text.len() == 20 { return seconds }
+    let hours = number(text, 20, 22)
+    let minutes = number(text, 23, 25)
+    if hours > 23 || minutes > 59 { fail date_error() }
+    let offset = hours * 3600 + minutes * 60
+    if std.text.byte(text, 19) == 43 { seconds - offset } else { seconds + offset }
+}
+
+// One entity_id, or 1 to 16 distinct entity_ids. The caller applies read policy
+// to every ID.
+fn history_ids(args: std.json.Value) -> Vec<str> fails { lua.Error } {
+    if args.get_view("entity_ids").is_none() { return [field(args, "entity_id")?.clone()] }
+    let error = "Expected entity_id, or entity_ids with 1 to 16 distinct IDs"
+    if args.get_view("entity_id").is_some() { fail lua.Error.host(error) }
+    let list = args.get("entity_ids") ?? fail lua.Error.host(error)
+    if !list.is_array() || list.len() < 1 || list.len() > 16 { fail lua.Error.host(error) }
+    let ids: Vec<str> = []
+    for i in 0..list.len() {
+        let value = list.at(i) ?? fail lua.Error.host(error)
+        let id = value.as_str() ?? fail lua.Error.host(error)
+        if !entity_id(id) || contains_name(ids, id) { fail lua.Error.host(error) }
+        ids.push(id.clone())
+    }
+    move ids
+}
+
+// Core returns 24 hours from start when end_time is absent, and the last 24
+// hours when both are absent.
+fn history_url(base: str, id: str, args: std.json.Value) -> str fails { lua.Error } {
+    only_keys(args, ["entity_id", "entity_ids", "start", "end"])?
+    let url = base.clone()
+    let end = ""
+    if args.get_view("start").is_some() {
+        let start = field(args, "start")?
+        let from = instant(start)?
+        url.push("/")
+        std.enc.push_percent(mut url, start, .Form)
+        if args.get_view("end").is_some() {
+            end = field(args, "end")?
+            let to = instant(end)?
+            if to <= from || to - from > 604800 { fail lua.Error.host("Expected end after start, at most 7 days later") }
+        }
+    } else if args.get_view("end").is_some() {
+        fail lua.Error.host("end requires start")
+    }
+    url.push("?filter_entity_id=$id&minimal_response&no_attributes")
+    if !end.is_empty() {
+        url.push("&end_time=")
+        std.enc.push_percent(mut url, end, .Form)
+    }
+    move url
+}
+
+// A Core log record starts with "YYYY-MM-DD HH:MM:SS.mmm LEVEL". Other lines,
+// such as tracebacks, belong to the record above them.
+priv fn record_start(line: str) -> bool {
+    line.len() > 19 && std.text.is_ascii_digit(std.text.byte(line, 0)) && std.text.byte(line, 4) == 45 &&
+        std.text.byte(line, 10) == 32 && std.text.byte(line, 13) == 58
+}
+
+priv fn keep_record(mut kept: Vec<str>, record: str, matches_level: bool, query: str) {
+    if record.is_empty() || !matches_level { return }
+    if !query.is_empty() && !std.text.ascii_lower_str(record).contains(query) { return }
+    kept.push(record.clone())
+}
+
+// Redaction runs over the whole log first, so a filter cannot split a private
+// key block or match hidden text. It keeps the line count, which lets the
+// original lines supply record boundaries and levels.
+fn log_result(text: str, args: std.json.Value) -> str fails { lua.Error } {
+    only_keys(args, ["query", "level", "limit"])?
+    let safe = filtered_log(text)
+    if args.len() == 0 { return move safe }
+    let query = ""
+    if args.get_view("query").is_some() {
+        query = std.text.ascii_lower_str(field(args, "query")?)
+        if query.is_empty() || query.len() > 128 { fail lua.Error.host("Expected query of 1 to 128 bytes") }
+    }
+    let wanted = ""
+    if args.get_view("level").is_some() {
+        wanted = field(args, "level")?.clone()
+        if !contains_name(["DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"], wanted) {
+            fail lua.Error.host("Expected level DEBUG, INFO, WARNING, ERROR or CRITICAL")
+        }
+    }
+    let limit: u64 = 200
+    if args.get_view("limit") is .Some(value) {
+        let n = value.as_f64() ?? fail lua.Error.host("Expected number limit")
+        if !(n >= 1.0 && n <= 1000.0) || n.to_u64().to_f64() != n { fail lua.Error.host("Expected limit from 1 to 1000") }
+        limit = n.to_u64()
+    }
+    let kept: Vec<str> = []
+    let record = ""
+    let level = ""
+    let start: u64 = 0
+    let safe_start: u64 = 0
+    while start < text.len() {
+        let end = text.find_from("\n", start) ?? text.len()
+        let safe_end = safe.find_from("\n", safe_start) ?? safe.len()
+        let line = text[start..end].clone()
+        if record_start(line) {
+            keep_record(mut kept, record, wanted.is_empty() || level == wanted, query)
+            record = ""
+            level = (line.split(" ").get(2) ?? "").clone()
+        }
+        if !record.is_empty() { record.push("\n") }
+        record.push(safe[safe_start..safe_end].clone())
+        start = end + 1
+        safe_start = safe_end + 1
+    }
+    keep_record(mut kept, record, wanted.is_empty() || level == wanted, query)
+    let first = if kept.len() > limit { kept.len() - limit } else { 0 }
+    let out = ""
+    for i in first..kept.len() {
+        if i > first { out.push("\n") }
+        out.push(kept[i])
+    }
+    move out
+}

@@ -1,0 +1,49 @@
+namespace green
+
+// Store only server-selected labels. No request text, arguments or results.
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+struct Activity { at: i64, action: str, outcome: str }
+
+struct AgentStore { data: Directory, save_after: u64 = 0 }
+
+fn append_activity(mut entry: Credential, action: str, outcome: str) needs { std.sys.Clock } {
+    let at = std.sys.Clock.wall().ns / 1_000_000
+    if outcome != "saved" { entry.last_used = .Some(at) }
+    if entry.activity.len() >= 20 { let _ = entry.activity.remove(0) ?? return }
+    entry.activity.push(Activity { at, action: action.clone(), outcome: outcome.clone() })
+}
+
+fn record(mut store: AgentStore, key: str, action: str, outcome: str, by_id: bool = false) needs { std.sys.Clock } {
+    for i in 0..store.data.agents.len() {
+        // Reviews can finish after rotation. Only activity attribution uses the stable ID.
+        let matches = if by_id { store.data.agents[i].identity.id == key } else { store.data.agents[i].digest == key }
+        if !matches { continue }
+        append_activity(mut store.data.agents[i], action, outcome)
+        if store.save_after == 0 { store.save_after = std.sys.Clock.now() + 15_000_000_000 }
+        return
+    }
+}
+
+// Serialize on the same lock as grant edits so a delayed save cannot undo a
+// rotation or revocation. A telemetry write failure must not drop credentials.
+fn flush_activity(mut store: AgentStore, shutdown: bool) needs { std.sys.Fs, std.sys.Clock } {
+    if store.save_after == 0 || store.data.version != 1 { return }
+    let now = std.sys.Clock.now()
+    if !shutdown && now < store.save_after { return }
+    let json = std.json.encode(store.data)
+    if json.len() <= 2_000_000 && (try std.sys.Fs.write(STORE, std.bytes.of_str(json))).is_ok() {
+        store.save_after = 0
+    } else { store.save_after = now + 15_000_000_000 }
+}
+
+fn activity_name(req: http.Request, dispatch: Dispatch) -> str {
+    if req.route_id() == 2 { return "disconnect" }
+    if !dispatch.action.is_empty() { return dispatch.action.clone() }
+    let msg = std.json.Value.parse_bytes(req.body_bytes()) ?? return "request"
+    let method = (msg.get_view("method") ?? return "request").as_str() ?? return "request"
+    for known in ["initialize", "tools/list", "ping", "server/discover"] {
+        if method == known { return known.clone() }
+    }
+    "request"
+}

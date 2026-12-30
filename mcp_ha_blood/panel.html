@@ -1,0 +1,1857 @@
+<!doctype html>
+<html lang="en" data-network="__BLOOD_NETWORK__" data-lan="__BLOOD_LAN__">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width,initial-scale=1" />
+    <meta name="referrer" content="no-referrer" />
+    <title>HA Blood MCP Server · Agents</title>
+    <style>
+      :root {
+        color-scheme: light dark;
+        font:
+          16px/1.5 system-ui,
+          sans-serif;
+        --accent: light-dark(#ae1737, #ff8797);
+        --border: color-mix(in srgb, CanvasText 17%, transparent);
+        --muted: color-mix(in srgb, CanvasText 72%, Canvas);
+      }
+      * {
+        box-sizing: border-box;
+      }
+      body {
+        background: Canvas;
+        color: CanvasText;
+        margin: 0 auto;
+        padding: clamp(16px, 5vw, 48px);
+        max-width: 800px;
+        -webkit-font-smoothing: antialiased;
+        font-variant-numeric: tabular-nums;
+      }
+      /* Give the embedded page its own layer during Home Assistant’s fade-in.
+         Release it immediately afterwards to avoid a permanent GPU surface. */
+      @supports (-webkit-touch-callout: none) {
+        body {
+          animation: first-paint 400ms;
+        }
+        @keyframes first-paint {
+          from,
+          to {
+            transform: translateZ(0);
+          }
+        }
+      }
+      h1,
+      h2,
+      p {
+        margin: 0 0 0.6rem;
+      }
+      h2 {
+        font-size: 1.22rem;
+      }
+      p,
+      small {
+        color: var(--muted);
+      }
+      header,
+      article,
+      footer {
+        display: flex;
+        align-items: center;
+        gap: 0.65rem;
+        flex-wrap: wrap;
+      }
+      header,
+      article {
+        justify-content: space-between;
+      }
+      article {
+        border-top: 1px solid var(--border);
+        padding: 1rem 0;
+      }
+      article div {
+        flex: 1;
+        min-width: 10rem;
+        overflow-wrap: anywhere;
+      }
+      section {
+        margin: 1.6rem 0;
+      }
+      button,
+      input,
+      select,
+      textarea {
+        border: 1px solid var(--border);
+        border-radius: 12px;
+        background: Canvas;
+        color: CanvasText;
+        min-height: 44px;
+        font: inherit;
+        padding: 0.65rem 0.85rem;
+      }
+      button {
+        cursor: pointer;
+        color: var(--accent);
+        font-weight: 600;
+      }
+      :is(button, summary, a, input, select, textarea) {
+        touch-action: manipulation;
+        scroll-margin-block: 0.75rem;
+      }
+      @media (hover: hover) and (pointer: fine) {
+        button:enabled:hover {
+          border-color: currentColor;
+        }
+        .segments button[aria-pressed="false"]:hover {
+          color: CanvasText;
+        }
+        summary:hover {
+          text-decoration: underline;
+          text-underline-offset: 3px;
+        }
+      }
+      button,
+      summary {
+        -webkit-tap-highlight-color: transparent;
+      }
+      button:enabled:active,
+      summary:active {
+        opacity: 0.65;
+      }
+      @media (prefers-reduced-motion: no-preference) {
+        button {
+          transition:
+            transform 150ms ease-out,
+            border-color 150ms ease-out,
+            color 150ms ease-out;
+        }
+        button:enabled:active {
+          transform: scale(0.96);
+        }
+        #refresh.spinning svg {
+          animation: spin 600ms linear infinite;
+        }
+        @keyframes spin {
+          to {
+            transform: rotate(360deg);
+          }
+        }
+      }
+      #feedback:not(:empty) {
+        margin: 0.5rem 0;
+        color: var(--muted);
+      }
+      .primary {
+        background: var(--accent);
+        color: Canvas;
+        border-color: transparent;
+      }
+      button:disabled {
+        opacity: 0.55;
+        cursor: wait;
+      }
+      label,
+      details,
+      footer {
+        margin-top: 1rem;
+        display: block;
+      }
+      summary {
+        cursor: pointer;
+        color: var(--accent);
+      }
+      input,
+      select,
+      textarea {
+        width: 100%;
+        margin-top: 0.35rem;
+      }
+      textarea,
+      code {
+        font:
+          14px/1.5 ui-monospace,
+          monospace;
+        overflow-wrap: anywhere;
+      }
+      dialog {
+        width: min(31rem, calc(100% - 1.5rem));
+        max-width: none;
+        max-height: calc(100vh - 1.5rem);
+        max-height: calc(100dvh - 1.5rem);
+        overflow-y: auto;
+        overflow-wrap: anywhere;
+        scroll-padding-block: 1rem;
+        margin: auto;
+        border: 1px solid var(--border);
+        color: CanvasText;
+        background: Canvas;
+        padding: clamp(1rem, 4vw, 1.35rem);
+        border-radius: 18px;
+      }
+      dialog::backdrop {
+        background: light-dark(rgb(238 240 242 / 88%), rgb(8 8 10 / 88%));
+      }
+      footer {
+        display: flex;
+        justify-content: flex-end;
+      }
+      [role="alert"],
+      .danger {
+        color: light-dark(#a52b23, #ffaca5);
+      }
+      [role="alert"]:empty {
+        display: none;
+      }
+      #events {
+        list-style: none;
+        margin: 0;
+        padding: 0;
+      }
+      #events li {
+        border-top: 1px solid var(--border);
+        padding: 0.5rem 0;
+      }
+      #events time {
+        display: block;
+        color: var(--muted);
+        font-size: 0.85rem;
+      }
+      #manage details {
+        margin: 0;
+        border-top: 1px solid var(--border);
+      }
+      #manage details[open] {
+        padding-bottom: 1rem;
+      }
+      #manage summary {
+        display: flex;
+        align-items: center;
+        gap: 0.5rem;
+        min-height: 48px;
+        color: CanvasText;
+        font-weight: 500;
+      }
+      #manage summary::-webkit-details-marker {
+        display: none;
+      }
+      #manage summary::after {
+        content: "";
+        margin-inline: auto 0.35rem;
+        flex: none;
+        width: 0.45rem;
+        height: 0.45rem;
+        border: solid var(--muted);
+        border-width: 0 1.5px 1.5px 0;
+        transform: rotate(-45deg);
+      }
+      #manage details[open] summary::after {
+        transform: rotate(45deg);
+      }
+      #manage summary span {
+        margin-left: auto;
+        font-size: 0.85rem;
+        color: var(--muted);
+        text-align: right;
+        font-weight: 400;
+      }
+      #manage summary:has(span)::after {
+        margin-left: 0.25rem;
+      }
+      #manage label {
+        font-size: 0.9rem;
+        font-weight: 500;
+      }
+      #manage :is(input, select, textarea) {
+        font-size: 1rem;
+        font-weight: 400;
+      }
+      #manage small {
+        text-wrap: pretty;
+      }
+      #manage summary + label {
+        margin-top: 0.25rem;
+      }
+      #scope,
+      #connectFields:not([hidden]) {
+        margin-bottom: 1rem;
+      }
+      #manage footer {
+        margin-top: 0;
+      }
+      #tokenActions div {
+        display: flex;
+        gap: 0.6rem;
+        flex-wrap: wrap;
+      }
+      @media (min-width: 540px) {
+        #identity {
+          display: grid;
+          grid-template-columns: 1fr 1fr;
+          gap: 1rem;
+        }
+        #identity label {
+          min-width: 0;
+        }
+      }
+      #pending article {
+        display: block;
+        overflow-wrap: anywhere;
+      }
+      #pending pre {
+        white-space: pre-wrap;
+        unicode-bidi: plaintext;
+      }
+      header {
+        margin-bottom: 0.8rem;
+      }
+      header h1 {
+        margin: 0;
+        font-size: 1.6rem;
+      }
+      header footer {
+        margin: 0;
+        gap: 0.45rem;
+      }
+      #refresh {
+        display: grid;
+        place-items: center;
+        padding: 0;
+        width: 44px;
+      }
+      section:empty {
+        display: none;
+      }
+      #setup {
+        border: 1px solid var(--border);
+        border-radius: 16px;
+        padding: 0 1rem;
+      }
+      #setup summary {
+        font-weight: 600;
+        padding: 0.85rem 0;
+      }
+      #steps {
+        margin: 0;
+        padding-left: 1.4rem;
+      }
+      #steps li {
+        margin-bottom: 0.7rem;
+        padding-left: 0.2rem;
+      }
+      #steps li::marker {
+        color: var(--accent);
+        font-weight: 600;
+      }
+      #route {
+        padding-bottom: 1rem;
+      }
+      #route p,
+      #secret p {
+        margin-bottom: 0.875rem;
+      }
+      #routeDescription,
+      #routeHint,
+      #probe,
+      #routeHelp,
+      #probe > div,
+      #endpoint footer,
+      #transferHelp,
+      #transferAction,
+      #warning:not(:empty) {
+        margin-top: 0.75rem;
+      }
+      #routeHint,
+      #routeDescription,
+      #routeHelp {
+        margin-bottom: 0;
+      }
+      #route #health {
+        display: block;
+      }
+      #route #health + div {
+        margin-top: 0.5rem;
+      }
+      #urlStatus:not(:empty),
+      #transferStatus:not(:empty) {
+        display: block;
+        margin-top: 0.5rem;
+      }
+      #setupWarning:not(:empty) {
+        display: block;
+        margin-top: 0.6rem;
+      }
+      #config {
+        display: block;
+        margin-top: 0.75rem;
+        min-height: 5.7rem;
+        font-size: 16px;
+      }
+      label[hidden],
+      details[hidden],
+      #config[hidden] {
+        display: none;
+      }
+      .pair,
+      #destination:not([hidden]) {
+        display: grid;
+        grid-template-columns: minmax(0, 1fr) 5.75rem;
+        gap: 0.6rem;
+      }
+      #destination label {
+        font-size: 0.9rem;
+        margin-top: 0.75rem;
+      }
+      #destination input {
+        font-size: 16px;
+        padding: 0.6rem;
+      }
+      .segments {
+        display: flex;
+        background: color-mix(in srgb, CanvasText 6%, Canvas);
+        border-radius: 14px;
+        padding: 3px;
+      }
+      .segments button {
+        flex: 1;
+        border: 0;
+        padding: 0.4rem;
+        background: transparent;
+        color: var(--muted);
+      }
+      .segments [aria-pressed="true"] {
+        background: Canvas;
+        color: var(--accent);
+      }
+      #copy {
+        flex: 1;
+      }
+      #copyHint {
+        display: block;
+        margin-top: 0.6rem;
+      }
+      #reviews label:has(#confirm) {
+        display: flex;
+        gap: 0.6rem;
+        align-items: center;
+        min-height: 44px;
+      }
+      #includeAll,
+      #confirm {
+        margin: 0;
+        height: 20px;
+        min-height: 20px;
+        width: 20px;
+        flex: none;
+        accent-color: var(--accent);
+      }
+      dialog footer {
+        margin-top: 1rem;
+        padding-top: 0.85rem;
+        border-top: 1px solid var(--border);
+      }
+      dialog small:not(:empty):not([hidden]) {
+        display: block;
+        margin-top: 0.5rem;
+      }
+      dialog summary {
+        padding-block: 0.55rem;
+        min-height: 44px;
+      }
+      dialog details {
+        margin-top: 0.35rem;
+      }
+      dialog details + details {
+        border-top: 1px solid var(--border);
+      }
+      dialog textarea {
+        font-size: 16px;
+        max-height: 12rem;
+      }
+      dialog :is(input, textarea, select, button) {
+        min-width: 0;
+      }
+      @media (max-height: 500px) {
+        dialog {
+          padding: 0.85rem 1rem;
+        }
+        dialog h2 {
+          margin-bottom: 0.35rem;
+        }
+        dialog label,
+        #connectFields {
+          margin-top: 0.6rem;
+        }
+        #config {
+          max-height: 6rem;
+        }
+      }
+      .brand {
+        display: flex;
+        align-items: center;
+        gap: 0.45rem;
+        color: var(--accent);
+        font:
+          700 12px ui-monospace,
+          monospace;
+        letter-spacing: 0.12em;
+        text-transform: uppercase;
+        margin-bottom: 1rem;
+      }
+      .brand svg {
+        width: 22px;
+        height: 24px;
+      }
+      h1,
+      h2 {
+        letter-spacing: -0.035em;
+        text-wrap: balance;
+      }
+      :is(button, summary, a, input, textarea, select):focus-visible {
+        outline: 2px solid CanvasText;
+        outline-offset: 2px;
+      }
+      input,
+      textarea,
+      select {
+        font-size: max(1rem, 16px);
+      }
+      #routeDescription,
+      #routeHint,
+      #connectionNote {
+        text-wrap: pretty;
+      }
+      @media (max-width: 420px) {
+        .segments {
+          flex-direction: column;
+          align-items: stretch;
+        }
+        .segments button {
+          flex: none;
+          text-align: left;
+          padding-inline: 0.75rem;
+        }
+        .segments [aria-pressed="true"]::after {
+          content: "✓" / "";
+          float: right;
+        }
+      }
+      #connectFields {
+        margin-top: 1rem;
+      }
+      #connectFields label {
+        margin: 0;
+        font-size: 0.9rem;
+      }
+      #connectFields input {
+        min-width: 0;
+        font-size: 16px;
+        padding: 0.55rem;
+      }
+      #connectionNote {
+        display: block;
+        margin-top: 0.45rem;
+        overflow-wrap: anywhere;
+      }
+      @media (max-width: 360px) {
+        .pair,
+        #destination:not([hidden]) {
+          grid-template-columns: 1fr;
+        }
+        #secret footer {
+          flex-direction: column-reverse;
+          align-items: stretch;
+        }
+        header h1 {
+          font-size: 1.3rem;
+        }
+        button {
+          padding: 0.6rem;
+        }
+      }
+    </style>
+  </head>
+  <body>
+    <div class="brand">
+      <svg viewBox="0 0 24 26" aria-hidden="true" fill="currentColor">
+        <path d="M12 0C9 5 2 12 2 16a10 10 0 0 0 20 0C22 12 15 5 12 0Z" />
+        <path d="M6 16l6-5 6 5v5h-4v-4h-4v4H6Z" fill="Canvas" />
+      </svg>
+      HA Blood
+    </div>
+    <header>
+      <h1>Agents</h1>
+      <footer>
+        <button id="refresh" aria-label="Refresh agents" title="Refresh agents">
+          <svg
+            width="21"
+            height="21"
+            viewBox="0 0 24 24"
+            aria-hidden="true"
+            fill="none"
+            stroke="currentColor"
+            stroke-width="2"
+            stroke-linecap="round"
+            stroke-linejoin="round"
+          >
+            <path d="M20 5v6h-6M20 11a8 8 0 1 0-1.2 5.3" />
+          </svg>
+        </button>
+        <button id="add" class="primary" disabled>Create agent</button>
+      </footer>
+    </header>
+    <p>
+      An agent gives one AI assistant access to your home. You choose what it
+      can see and do.
+    </p>
+    <div role="status" id="feedback"></div>
+    <p role="alert" id="error"></p>
+    <p role="status" id="recovery" hidden>
+      The token was hidden when you left the panel. If you missed it, open
+      Manage → Token and access → Replace token.
+    </p>
+    <p role="alert" id="reviewError"></p>
+    <section id="pending" aria-live="polite"></section>
+    <details id="setup">
+      <summary id="network">Check connection</summary>
+      <ol id="steps"></ol>
+      <p id="restart">
+        Save your changes and restart HA Blood. Then reopen this panel.
+      </p>
+      <div id="route" hidden>
+        <p>How will your assistant connect?</p>
+        <div class="segments" role="group" aria-label="Connection">
+          <button id="tailMode">Home &amp; away</button>
+          <button id="lanMode">Home only</button>
+          <button id="httpsMode">Custom HTTPS</button>
+        </div>
+        <p id="routeDescription"></p>
+        <details id="proxyHelp" hidden>
+          <summary>Using Cloudflare Tunnel?</summary>
+          <p>
+            Point a dedicated hostname at HA Blood’s private HTTP port. Protect
+            it with Cloudflare Access. Your assistant must send its own Access
+            credentials on every request, alongside the HA Blood token. Add
+            those separately in the assistant. Never paste them here.
+          </p>
+        </details>
+        <label
+          ><span id="routeLabel"></span
+          ><input
+            id="routeAddress"
+            aria-describedby="routeHint"
+            spellcheck="false"
+            autocapitalize="none"
+            placeholder="192.168.1.20"
+            autocomplete="off"
+        /></label>
+        <p id="routeHint"></p>
+        <div id="probe" hidden>
+          <p id="privateProbe">
+            Open this link on the computer running your agent. You should see
+            <code>ok</code>. If you see it, choose Create agent above. Never
+            enter a password or token on that page.
+          </p>
+          <a
+            id="health"
+            target="_blank"
+            rel="noopener noreferrer"
+            style="overflow-wrap: anywhere; color: var(--accent)"
+          ></a>
+          <div><button id="copyHealth">Copy test link</button></div>
+          <p id="routeHelp"></p>
+          <div id="endpoint">
+            <label
+              >Server URL for your assistant<input
+                id="serverUrl"
+                readonly
+                spellcheck="false"
+            /></label>
+            <footer>
+              <button id="copyUrl">Copy URL</button>
+            </footer>
+            <details>
+              <summary id="codexSetup">Connect Codex</summary>
+              <p>
+                Add this section to <code>~/.codex/config.toml</code>. If
+                <code>ha_blood</code> already exists, update its URL instead.
+              </p>
+              <textarea
+                id="codexConfig"
+                aria-label="Codex TOML"
+                rows="5"
+                readonly
+                spellcheck="false"
+              ></textarea>
+              <footer><button id="copyCodex">Copy TOML</button></footer>
+              <p>
+                Choose Token only when creating the agent. Set
+                <code>HA_BLOOD_TOKEN</code> in the environment that starts
+                Codex, then restart Codex. The snippet contains no token.
+              </p>
+            </details>
+            <p id="urlStatus" role="status"></p>
+          </div>
+        </div>
+      </div>
+    </details>
+    <section id="list" aria-live="polite">Loading agents…</section>
+    <dialog id="manage" aria-labelledby="heading">
+      <form id="editor">
+        <h2 id="heading" tabindex="-1">Create agent</h2>
+        <p id="importNotice" hidden>
+          Review the imported permissions and exclusions for this home. Creating
+          this agent issues a new token.
+        </p>
+        <div id="identity">
+          <label
+            >Agent name<input
+              id="name"
+              autocomplete="off"
+              spellcheck="false"
+              placeholder="Kitchen assistant"
+              maxlength="48"
+              pattern="[a-zA-Z0-9][a-zA-Z0-9 _\.\-]{0,47}"
+              required
+          /></label>
+          <label
+            >Access<select id="preset">
+              <option value="read">Read only</option>
+              <option value="control">Device control</option>
+              <option value="administrator">Administrator</option>
+            </select></label
+          >
+        </div>
+        <small id="scope"></small>
+        <details id="reviews" hidden>
+          <summary>Approvals<span id="reviewSummary"></span></summary>
+          <label
+            ><input type="checkbox" id="confirm" /> Require approval for every
+            device action</label
+          >
+          <label
+            >Ask for approval in<select id="approval">
+              <option value="auto">Assistant when available</option>
+              <option value="home">Home Assistant only</option>
+              <option value="mcp">Assistant only</option>
+            </select></label
+          >
+          <small id="approvalHint"></small>
+          <label
+            >Time to respond<select id="timeout">
+              <option value="30">30 seconds</option>
+              <option value="60">1 minute</option>
+              <option value="120">2 minutes</option>
+              <option value="300">5 minutes</option>
+            </select></label
+          >
+        </details>
+        <div id="connectFields" hidden>
+          <div class="pair">
+            <label
+              ><span id="createLabel">Server address</span>
+              <input
+                id="createHost"
+                aria-describedby="managedPort connectionNote"
+                spellcheck="false"
+                autocomplete="off"
+                autocapitalize="none"
+              />
+            </label>
+            <label
+              >Port<input
+                id="createPort"
+                inputmode="numeric"
+                autocomplete="off"
+            /></label>
+          </div>
+          <small id="managedPort" hidden></small>
+          <small id="connectionNote" role="status"></small>
+        </div>
+        <details id="transfer">
+          <summary id="transferTitle">Import settings</summary>
+          <p id="transferHelp"></p>
+          <label id="allProfiles" hidden
+            ><input type="checkbox" id="includeAll" /> Include all saved
+            agents</label
+          >
+          <label id="chooseProfile" hidden
+            >Agent to review<select id="profileChoice"></select
+          ></label>
+          <textarea
+            id="profile"
+            aria-label="Agent settings"
+            rows="3"
+            autocomplete="off"
+            autocapitalize="off"
+            spellcheck="false"
+          ></textarea>
+          <button type="button" id="transferAction">Review settings</button>
+          <small id="transferStatus" role="status"></small>
+        </details>
+        <details id="rules">
+          <summary>Hide devices and sensors</summary>
+          <label
+            >Entity IDs or domains<textarea
+              id="exclude"
+              rows="3"
+              placeholder="lock.*, sensor.private"
+            ></textarea>
+          </label>
+          <small>Separate entries with commas or new lines.</small>
+        </details>
+        <div id="actions">
+          <details id="history">
+            <summary>Recent activity</summary>
+            <small
+              >Last 20 events, newest first. Request contents and results stay
+              private.</small
+            >
+            <ol id="events"></ol>
+          </details>
+          <details id="tokenActions">
+            <summary>Token and access</summary>
+            <p>
+              Replacing the token disconnects existing clients. Revoking access
+              also deletes the agent and its activity.
+            </p>
+            <div>
+              <button type="button" id="rotate">Replace token</button
+              ><button type="button" id="revoke" class="danger">Revoke</button>
+            </div>
+          </details>
+        </div>
+        <footer>
+          <button type="button" id="cancel">Cancel</button
+          ><button id="save" class="primary">Create agent</button>
+        </footer>
+      </form>
+      <p role="alert" id="warning"></p>
+    </dialog>
+    <dialog id="secret" aria-labelledby="secret-title">
+      <h2 id="secret-title">Connect your agent</h2>
+      <p>
+        Copy your setup now. It includes a private token that disappears when
+        you close this window or switch apps.
+      </p>
+      <div id="format" class="segments" role="group" aria-label="Copy format">
+        <button id="jsonMode" aria-pressed="true">Full setup (JSON)</button>
+        <button id="tokenMode" aria-pressed="false">Token only</button>
+      </div>
+      <div id="destination">
+        <label
+          ><span id="addressLabel">Server address</span
+          ><input
+            id="address"
+            placeholder="192.168.1.20"
+            autocomplete="off"
+            spellcheck="false"
+        /></label>
+        <label
+          >Port<input
+            id="port"
+            inputmode="numeric"
+            autocomplete="off"
+            placeholder="9587"
+        /></label>
+      </div>
+      <label id="agentUrlRow"
+        >Server URL<input id="agentUrl" readonly spellcheck="false"
+      /></label>
+      <small id="setupWarning"></small>
+      <small id="copyHint" role="status"></small>
+      <textarea
+        aria-label="MCP configuration"
+        readonly
+        id="config"
+        rows="5"
+        autocomplete="off"
+        spellcheck="false"
+      ></textarea>
+      <footer>
+        <button id="done">Done</button
+        ><button class="primary" id="copy">Copy configuration</button>
+      </footer>
+    </dialog>
+    <script type="module">
+      const $ = (id) => document.getElementById(id),
+        editor = $("editor"),
+        dialog = $("manage"),
+        secret = $("secret");
+      const mapped = Number(document.documentElement.dataset.network);
+      const validPort = (port) =>
+        /^[1-9]\d{0,4}$/.test(port) && Number(port) <= 65535;
+      function privateAddress(ip) {
+        const [a, b] = ip.split(".").map(Number);
+        return (
+          (a === 10 ||
+            (a === 192 && b === 168) ||
+            (a === 172 && b >= 16 && b <= 31) ||
+            (a === 100 && b >= 64 && b <= 127)) &&
+          /^\d{1,3}(\.\d{1,3}){3}$/.test(ip) &&
+          ip.split(".").every((n) => String(+n) === n && +n <= 255)
+        );
+      }
+      const routeAddress = $("routeAddress");
+      $("route").hidden = !validPort(mapped);
+      const addresses = { lan: "", tail: "", https: "" };
+      // Only dedicated HTTPS hosts. Never put user-supplied paths or credentials into a link or snippet.
+      function httpsBase(value) {
+        // A bare hostname gets https://. Every check below still applies.
+        if (!value.includes("://")) value = "https://" + value;
+        const match =
+          /^https:\/\/([a-z0-9.-]+)(?::([1-9]\d{0,4}))?(?:\/mcp|\/)?$/i.exec(
+            value,
+          );
+        if (!match || (match[2] && !validPort(match[2]))) return "";
+        const host = match[1].toLowerCase();
+        if (
+          host.length > 253 ||
+          !/\.[a-z]{2,63}$/.test(host) ||
+          !host
+            .split(".")
+            .every((label) =>
+              /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/.test(label),
+            )
+        )
+          return "";
+        try {
+          const url = new URL(value);
+          return url.hostname === host && ["/", "/mcp"].includes(url.pathname)
+            ? url.origin
+            : "";
+        } catch {
+          return "";
+        }
+      }
+      const modeFor = (ip) => (ip.startsWith("100.") ? "tail" : "lan");
+      let mode = "tail";
+      // A .local name can resolve to link-local IPv6 first. The listener uses IPv4.
+      const lan = document.documentElement.dataset.lan || "";
+      if (privateAddress(lan) && modeFor(lan) === "lan") addresses.lan = lan;
+      if (location.hostname.endsWith(".local")) {
+        mode = "lan";
+      } else if (privateAddress(location.hostname)) {
+        const current = modeFor(location.hostname);
+        addresses[current] = location.hostname;
+        mode = current;
+      }
+      const serverUrl = $("serverUrl");
+      const codexConfig = $("codexConfig");
+      let urlRevision = 0;
+      function selectRoute(next) {
+        mode = next;
+        routeAddress.value = addresses[mode];
+        routeAddress.oninput();
+      }
+      $("lanMode").onclick = () => selectRoute("lan");
+      $("tailMode").onclick = () => selectRoute("tail");
+      $("httpsMode").onclick = () => selectRoute("https");
+      routeAddress.oninput = () => {
+        const ip = routeAddress.value.trim();
+        const custom = mode === "https";
+        routeAddress.inputMode = custom ? "url" : "text";
+        const base = custom ? httpsBase(ip) : "http://" + ip + ":" + mapped;
+        const valid = custom ? !!base : privateAddress(ip);
+        const mismatch = !custom && valid && modeFor(ip) !== mode;
+        addresses[mode] = valid && !mismatch ? ip : "";
+        const remote = mode === "tail";
+        for (const key of Object.keys(addresses))
+          $(key + "Mode").setAttribute("aria-pressed", String(mode === key));
+        $("proxyHelp").hidden = !custom;
+        if (custom) {
+          $("routeDescription").textContent =
+            "Use an existing secure gateway dedicated to HA Blood. Your usual Home Assistant address won’t work here.";
+          $("routeLabel").textContent = "HA Blood HTTPS address";
+          routeAddress.placeholder = "https://mcp.example.com";
+          $("routeHint").textContent =
+            "Enter your hostname or full HTTPS address, optionally ending in /mcp. Leave out passwords, tokens and other paths.";
+        } else {
+          $("routeDescription").textContent = remote
+            ? "Use one address everywhere. Keep Tailscale connected on both Home Assistant and the device running your assistant."
+            : "Use this when the device running your assistant stays on your home network, even if you use your phone elsewhere.";
+          $("routeLabel").textContent = remote
+            ? "Home Assistant’s Tailscale address"
+            : "Home Assistant’s local IP address";
+          routeAddress.placeholder = remote ? "100.88.0.2" : "192.168.1.20";
+          $("routeHint").textContent = mismatch
+            ? remote
+              ? "That address only works at home. Enter the Tailscale address starting with 100 or choose Home only."
+              : "For a Tailscale address, choose Home & away."
+            : ip && !valid
+              ? "Enter the address using numbers and dots only."
+              : remote
+                ? "In Tailscale, select your Home Assistant device and copy the address starting with 100."
+                : "In Home Assistant, open Settings → System → Network. Use the address of your Home Assistant device, not your phone.";
+        }
+        const show = !$("route").hidden && valid && !mismatch;
+        $("probe").hidden = !show;
+        $("routeHint").hidden = show;
+        const health = $("health");
+        health.removeAttribute("href");
+        health.textContent = "";
+        urlRevision++;
+        serverUrl.value = "";
+        codexConfig.value = "";
+        $("urlStatus").textContent = "";
+        $("endpoint").hidden = true;
+        if (!show) return;
+
+        $("privateProbe").hidden = custom;
+        health.href = base + "/health";
+        health.textContent = health.href;
+        $("routeHelp").textContent = custom
+          ? "Verify the hostname before sharing a token. An authenticated gateway may deny this browser. Test from your assistant with its gateway credentials. Never enter a token on this page."
+          : remote
+            ? "Verify this is your Home Assistant device in Tailscale before sharing a token."
+            : "Only use trusted home Wi-Fi. Someone monitoring this connection could read your token.";
+        $("endpoint").hidden = false;
+        serverUrl.value = base + "/mcp";
+        codexConfig.value = [
+          "[mcp_servers.ha_blood]",
+          'url = "' + serverUrl.value + '"',
+          'bearer_token_env_var = "HA_BLOOD_TOKEN"',
+        ].join("\n");
+        $("urlStatus").textContent =
+          "Already connected? Change just the URL in your client and keep its token.";
+      };
+      function copySelection() {
+        // Local HTTP can lack the asynchronous Clipboard API.
+        try {
+          return !navigator.clipboard && document.execCommand?.("copy");
+        } catch {
+          return false;
+        }
+      }
+      async function copyConnection(field, label) {
+        const value = field.value ?? field.href;
+        if (!value) return;
+        const revision = ++urlRevision;
+        $("urlStatus").textContent = "Copying…";
+        try {
+          await navigator.clipboard.writeText(value);
+          if (revision === urlRevision)
+            $("urlStatus").textContent = label + " copied.";
+        } catch {
+          if (revision !== urlRevision) return;
+          field.focus();
+          if (field.select) field.select();
+          else getSelection().selectAllChildren(field);
+          if (copySelection()) {
+            $("urlStatus").textContent = label + " copied.";
+            return;
+          }
+          $("urlStatus").textContent =
+            "Use Copy on the selected " + label + ".";
+        }
+      }
+      $("copyHealth").onclick = () => copyConnection($("health"), "test link");
+      $("copyUrl").onclick = () => copyConnection(serverUrl, "URL");
+      $("copyCodex").onclick = () => copyConnection(codexConfig, "TOML");
+      selectRoute(mode);
+      const steps = [];
+      if (!mapped)
+        steps.push(
+          mapped === 0
+            ? "To let assistants connect, open Settings → Apps → HA Blood → Configuration → Network. Turn on Show disabled ports and enter 9587 beside 9587/tcp."
+            : "HA Blood couldn’t read your connection settings. Check the number beside 9587/tcp in Configuration → Network.",
+        );
+      $("network").textContent = steps.length
+        ? "Finish connection setup"
+        : "Check connection";
+      $("setup").open = steps.length > 0;
+      $("restart").hidden = !steps.length;
+      for (const step of steps) {
+        const li = document.createElement("li");
+        li.textContent = step;
+        $("steps").append(li);
+      }
+      // A failed port lookup still permits manual entry. A disabled port does not.
+      const tokenOnly = mapped === 0;
+      $("jsonMode").disabled = tokenOnly;
+      let selected,
+        pending = false,
+        expired = false,
+        visibilityRevision = 0;
+      const sessionError =
+        "Home Assistant access ended. Reopen HA Blood as an administrator.";
+      function expire() {
+        expired = true;
+        clearInterval(poll);
+        hideToken();
+        dialog.close();
+        selected = undefined;
+        editor.reset();
+        $("recovery").hidden = true;
+        $("events").replaceChildren();
+        $("list").replaceChildren();
+        $("pending").replaceChildren();
+        $("add").disabled = $("refresh").disabled = true;
+        $("error").textContent = sessionError;
+        $("reviewError").textContent = "";
+      }
+      async function api(data, path = "agents") {
+        if (expired) throw Error(sessionError);
+        const signal = data ? undefined : AbortSignal.timeout(10000);
+        try {
+          const r = await fetch("./" + path, {
+            signal,
+            method: data ? "POST" : "GET",
+            headers: {
+              "X-Blood-Panel": "1",
+              "Content-Type": "application/json",
+            },
+            body: JSON.stringify(data),
+            cache: "no-store",
+            redirect: "error",
+          });
+          if (r.status === 401 || r.status === 403) expire();
+          if (expired) throw Error(sessionError);
+          if (!r.ok)
+            throw Error(
+              {
+                400: "Check the name and exclusions. Agent names must be unique.",
+                409: "Agent changed. Close and reopen to refresh.",
+                503: "Change unconfirmed. Check storage and restart HA Blood. Verify permissions and retry any failed revocation.",
+              }[r.status] || "Unable to reach HA Blood. Reopen the panel.",
+            );
+          const result = r.status === 204 ? null : await r.json();
+          if (expired) throw Error(sessionError);
+          return result;
+        } catch (error) {
+          if (expired) throw Error(sessionError);
+          if (signal?.aborted)
+            throw Error("Loading timed out. Tap Refresh to try again.");
+          throw error;
+        }
+      }
+      const checkFailed = "Unable to check requests. Retrying…";
+      let checking = false;
+      function reviewCard({ id, name, action }) {
+        const card = document.createElement("article"),
+          title = document.createElement("strong"),
+          args = document.createElement("pre"),
+          time = document.createElement("small");
+        card.dataset.id = id;
+        title.textContent =
+          name +
+          " · " +
+          action.risk +
+          " · " +
+          action.operation +
+          (action.temperature_unit ? " (" + action.temperature_unit + ")" : "");
+        args.textContent = action.arguments;
+        card.append(title, args, time);
+        const controls = document.createElement("footer");
+        for (const approve of [false, true]) {
+          const button = document.createElement("button");
+          button.textContent = approve ? "Approve once" : "Deny";
+          button.onclick = async () => {
+            for (const b of controls.children) b.disabled = true;
+            button.textContent = approve ? "Approving…" : "Denying…";
+            try {
+              await api({ id, approve }, "pending");
+              card.remove();
+              $("reviewError").textContent = "";
+            } catch {
+              if (expired) return;
+              $("reviewError").textContent =
+                "Decision unconfirmed. Check whether the request is still pending.";
+              card.remove();
+            }
+            await checkReviews();
+          };
+          controls.append(button);
+        }
+        card.append(controls);
+        return card;
+      }
+      async function checkReviews() {
+        if (checking || expired || document.hidden) return;
+        checking = true;
+        try {
+          const rows = await api(undefined, "pending"),
+            list = $("pending");
+          if ($("reviewError").textContent === checkFailed)
+            $("reviewError").textContent = "";
+          for (const card of [...list.children])
+            if (!rows.some((r) => r.id === card.dataset.id)) card.remove();
+          for (const row of rows) {
+            let card = [...list.children].find((c) => c.dataset.id === row.id);
+            if (!card) {
+              card = reviewCard(row);
+              list.append(card);
+            }
+            card.querySelector("small").textContent =
+              Math.ceil(row.remaining / 1000) + " seconds remaining";
+          }
+        } catch {
+          if (expired) return;
+          $("pending").replaceChildren();
+          if (!$("reviewError").textContent)
+            $("reviewError").textContent = checkFailed;
+        } finally {
+          checking = false;
+        }
+      }
+      function label(preset, limited) {
+        if (preset === "administrator")
+          return limited ? "Restricted control" : "Administrator";
+        return preset === "read" ? "Read only" : "Device control";
+      }
+      function approvalHint() {
+        $("reviewSummary").textContent =
+          { auto: "Assistant first", home: "Home Assistant", mcp: "Assistant" }[
+            $("approval").value
+          ] +
+          " · " +
+          $("timeout").selectedOptions[0].textContent;
+        $("approvalHint").textContent =
+          {
+            auto: "Your assistant reports your answer. Choose Home Assistant only if you don’t trust it to ask.",
+            home: "Review requests here in Home Assistant.",
+            mcp: "If your assistant can’t ask you, the action is blocked. Only use this with an assistant you trust.",
+          }[$("approval").value] +
+          " Approve critical actions in HA Blood. Keep it open for requests. No push alerts.";
+      }
+      $("timeout").onchange = $("approval").onchange = approvalHint;
+      function scope() {
+        approvalHint();
+        const admin = $("preset").value === "administrator";
+        const limited = /[^,\s]/.test($("exclude").value);
+        $("reviews").hidden = $("preset").value === "read";
+        $("scope").textContent =
+          $("preset").value === "read"
+            ? "Can see all device and sensor data by default. Can’t change anything."
+            : admin
+              ? limited
+                ? "Restricted control. Exclusions disable Administrator functions and metrics. Removing all exclusions restores full Administrator access."
+                : "Can control devices including smart plugs, change settings and view CPU and memory use. Sensitive changes require approval."
+              : "Can turn lights, switches and fans on or off, dim lights, change volume and set the temperature. Hide any smart plugs you don’t want it to control.";
+      }
+      $("preset").onchange = scope;
+      $("exclude").oninput = scope;
+      const date = new Intl.DateTimeFormat(undefined, {
+        dateStyle: "medium",
+        timeStyle: "medium",
+      });
+      function showActivity(events) {
+        const labels = {
+          create: "Agent created",
+          edit: "Access edited",
+          rotate: "Token replaced",
+          initialize: "Connection",
+          disconnect: "Disconnect",
+          search: "Tool search",
+          execute: "Run code",
+          review: "Action review",
+          "tools/list": "List tools",
+          ping: "Ping",
+          "server/discover": "Discovery",
+        };
+        const status = {
+          ok: "Succeeded",
+          failed: "Failed",
+          denied: "Denied",
+          expired: "Expired",
+          cancelled: "Cancelled",
+        };
+        $("events").replaceChildren();
+        $("history").open = false;
+        for (const event of [...events].reverse()) {
+          const row = document.createElement("li"),
+            time = document.createElement("time");
+          time.dateTime = new Date(event.at).toISOString();
+          time.textContent = date.format(event.at);
+          row.textContent =
+            (labels[event.action] ?? "Request") +
+            (event.outcome === "saved"
+              ? ""
+              : " · " + (status[event.outcome] ?? "Unknown"));
+          row.append(time);
+          $("events").append(row);
+        }
+        if (!events.length)
+          $("events").textContent = "No activity recorded yet.";
+      }
+      // Only saved permission fields may leave this screen. Never serialize
+      // the whole agent or the editable form, which may have unsaved changes.
+      function settings(g) {
+        return JSON.stringify({
+          format: "ha-blood-agent-v1",
+          name: g.name,
+          preset: g.preset,
+          exclude: g.exclude,
+          confirm_controls: g.confirm_controls ?? false,
+          approval: g.approval ?? "auto",
+          timeout: g.timeout ?? 60,
+        });
+      }
+      function parseSettings(text) {
+        if (text.length > 1600000) return;
+        let g;
+        try {
+          g = JSON.parse(text);
+        } catch {
+          return;
+        }
+        const group = Array.isArray(g);
+        const grants = group ? g : [g];
+        if (
+          !grants.length ||
+          grants.length > 100 ||
+          !grants.every(validSettings)
+        )
+          return;
+        if (
+          new Set(grants.map((x) => x.name.toLowerCase())).size !==
+          grants.length
+        )
+          return;
+        const canonical = group
+          ? "[" + grants.map(settings).join(",") + "]"
+          : settings(g);
+        if (canonical === text) return grants;
+      }
+      function validSettings(g) {
+        // Accept only the exact export format. Reject extra, missing or
+        // repeated keys and rules that the editor would split or trim.
+        if (
+          !g ||
+          typeof g.name !== "string" ||
+          g.name.trim() !== g.name ||
+          !/^[A-Za-z0-9][A-Za-z0-9 _.\-]{0,47}$/.test(g.name) ||
+          !["read", "control", "administrator"].includes(g.preset) ||
+          !["auto", "home", "mcp"].includes(g.approval) ||
+          ![30, 60, 120, 300].includes(g.timeout) ||
+          typeof g.confirm_controls !== "boolean" ||
+          !Array.isArray(g.exclude) ||
+          g.exclude.length > 128 ||
+          !g.exclude.every(
+            (r) =>
+              typeof r === "string" &&
+              r.length <= 255 &&
+              /^[a-z0-9_]+\.(?:[a-z0-9_]+|\*)$/.test(r),
+          ) ||
+          g.exclude.reduce((n, r) => n + r.length + 3, 0) > 15000
+        )
+          return;
+        return true;
+      }
+      const profile = $("profile"),
+        choice = $("profileChoice");
+      function resetChoice() {
+        choice.replaceChildren();
+        $("chooseProfile").hidden = true;
+        $("transferStatus").textContent = "";
+      }
+      profile.oninput = resetChoice;
+      $("transferAction").onclick = async () => {
+        const status = $("transferStatus");
+        if (selected) {
+          const source = selected,
+            text = profile.value;
+          try {
+            await navigator.clipboard.writeText(text);
+            if (selected === source && dialog.open && profile.value === text)
+              status.textContent = "Settings copied.";
+          } catch {
+            if (selected !== source || !dialog.open || profile.value !== text)
+              return;
+            profile.focus();
+            profile.select();
+            status.textContent = "Use Copy on the selected text.";
+          }
+          return;
+        }
+        const grants = parseSettings(profile.value.trim());
+        if (!grants) {
+          profile.value = "";
+          resetChoice();
+          status.textContent =
+            "Paste the complete, unchanged HA Blood settings. Never paste a token or MCP configuration.";
+          return;
+        }
+        if (grants.length > 1 && !choice.value) {
+          resetChoice();
+          choice.add(new Option("Choose an agent…", ""));
+          for (const g of grants)
+            choice.add(
+              new Option(
+                g.name + " · " + label(g.preset, g.exclude.length),
+                g.name,
+              ),
+            );
+          $("chooseProfile").hidden = false;
+          status.textContent =
+            "Choose one agent, then review its settings. Other agents stay unchanged.";
+          choice.focus();
+          return;
+        }
+        const g =
+          grants.length === 1
+            ? grants[0]
+            : grants.find((x) => x.name === choice.value);
+        if (!g) {
+          resetChoice();
+          return;
+        }
+        profile.value = "";
+        resetChoice();
+        $("transfer").open = false;
+        $("transfer").hidden = true;
+        $("importNotice").hidden = false;
+        $("heading").textContent = "Review imported settings";
+        fill(g);
+        $("name").focus();
+      };
+      function createDestination() {
+        const host = $("createHost").value.trim();
+        const port = validPort(mapped) ? String(mapped) : $("createPort").value;
+        const custom = mode === "https";
+        const valid = custom
+          ? !!httpsBase(host)
+          : privateAddress(host) && validPort(port);
+        $("save").textContent = host
+          ? "Create agent"
+          : "Create with token only";
+        $("connectionNote").textContent = !host
+          ? "Enter the address for a ready-to-copy setup, or leave it blank for just a token."
+          : !valid
+            ? custom
+              ? "Enter a dedicated HTTPS hostname."
+              : "Use a local or Tailscale address and port 1–65535."
+            : custom
+              ? "Check the gateway address before copying."
+              : modeFor(host) === "tail"
+                ? "Home & away with Tailscale connected."
+                : "Home only. To connect from anywhere, use your Home Assistant device’s Tailscale IP.";
+        return valid || !host;
+      }
+      function edit(agent, agents = []) {
+        selected = agent;
+        const grant = agent?.grant;
+        $("heading").textContent = grant ? "Manage agent" : "Create agent";
+        $("save").textContent = grant ? "Save changes" : "Create agent";
+        $("connectFields").hidden = !!grant || tokenOnly;
+        if (!grant && !tokenOnly) {
+          const host = $("createHost"),
+            port = $("createPort");
+          const custom = mode === "https";
+          $("createLabel").textContent = custom
+            ? "HTTPS gateway"
+            : "Server address";
+          host.value = addresses[mode];
+          host.placeholder = routeAddress.placeholder;
+          host.inputMode = routeAddress.inputMode;
+          const managed = validPort(mapped);
+          host.parentElement.style.gridColumn =
+            custom || managed ? "1 / -1" : "";
+          port.parentElement.hidden = custom || managed;
+          $("managedPort").hidden = custom || !managed;
+          $("managedPort").textContent = managed
+            ? "Port " + mapped + " · Configuration → Network"
+            : "";
+          port.value = validPort(mapped) ? String(mapped) : "";
+          host.oninput = port.oninput = createDestination;
+          createDestination();
+        }
+        $("actions").hidden = !grant;
+        showActivity(agent?.activity ?? []);
+        $("transfer").open = false;
+        $("transfer").hidden = false;
+        $("transferTitle").textContent = grant
+          ? "Export saved settings"
+          : "Import settings";
+        $("transferAction").textContent = grant
+          ? "Copy settings"
+          : "Review settings";
+        $("transferStatus").textContent = "";
+        $("transferHelp").textContent = grant
+          ? "Includes the name, permissions and approval preferences. No token or activity."
+          : "Paste settings from Manage → Export saved settings. Never paste a token or MCP configuration.";
+        resetChoice();
+        $("allProfiles").hidden = !grant || agents.length < 2;
+        const all = $("includeAll");
+        all.checked = false;
+        all.onchange = grant
+          ? () => {
+              profile.value = all.checked
+                ? "[" + agents.map((a) => settings(a.grant)).join(",") + "]"
+                : settings(grant);
+              $("transferStatus").textContent = all.checked
+                ? "Includes private entity names. Share only with a trusted administrator."
+                : "";
+            }
+          : null;
+        profile.readOnly = !!grant;
+        profile.value = grant ? settings(grant) : "";
+        $("importNotice").hidden = true;
+        fill(grant);
+        // Keep the keyboard closed until a touch user chooses a field.
+        const touch = window.matchMedia?.("(pointer: coarse)")?.matches;
+        $("heading").toggleAttribute("autofocus", !!touch);
+        dialog.showModal();
+        if (!touch) $("name").focus({ preventScroll: true });
+        dialog.scrollTop = 0;
+      }
+      function fill(grant) {
+        $("name").value = grant?.name || "";
+        $("preset").value = grant?.preset || "read";
+        $("confirm").checked = grant?.confirm_controls ?? false;
+        $("timeout").value = String(grant?.timeout ?? 60);
+        $("approval").value = grant?.approval ?? "auto";
+        $("rules").open = Boolean(grant?.exclude.length);
+        $("exclude").value = grant?.exclude.join(", ") || "";
+        $("warning").textContent = "";
+        $("reviews").open = !selected;
+        $("tokenActions").open = false;
+        scope();
+      }
+      let refreshRevision = 0;
+      async function refresh() {
+        const revision = ++refreshRevision;
+        $("refresh").setAttribute("aria-busy", "true");
+        try {
+          const agents = await api();
+          if (expired || revision !== refreshRevision) return;
+          $("list").replaceChildren();
+          if (!agents.length) {
+            $("list").textContent = "No agents yet.";
+            if (revision === 1) $("setup").open = true;
+          }
+          for (const a of agents) {
+            const row = document.createElement("article"),
+              info = document.createElement("div"),
+              title = document.createElement("strong"),
+              detail = document.createElement("small"),
+              button = document.createElement("button");
+            title.textContent = a.grant.name;
+            detail.textContent =
+              label(a.grant.preset, a.grant.exclude.length) +
+              " · " +
+              (a.grant.exclude.length
+                ? a.grant.exclude.length + " excluded"
+                : "All entities");
+            button.textContent = "Manage";
+            button.onclick = () => edit(a, agents);
+            const last = document.createElement("small");
+            last.textContent = a.last_used
+              ? "Last used " + date.format(a.last_used)
+              : "Never used";
+            info.append(
+              title,
+              document.createElement("br"),
+              detail,
+              document.createElement("br"),
+              last,
+            );
+            row.append(info, button);
+            $("list").append(row);
+          }
+          $("add").disabled = false;
+          $("error").textContent = "";
+        } catch (e) {
+          if (expired || revision !== refreshRevision) return;
+          $("list").replaceChildren();
+          $("add").disabled = true;
+          $("error").textContent = e.message;
+        } finally {
+          if (revision === refreshRevision)
+            $("refresh").removeAttribute("aria-busy");
+        }
+      }
+      function reveal(name, token, destination) {
+        const input = $("address"),
+          output = $("config");
+        const custom = mode === "https";
+        input.value = destination?.host ?? addresses[mode];
+        input.placeholder = routeAddress.placeholder;
+        $("addressLabel").textContent = custom
+          ? "HA Blood HTTPS address"
+          : "Server address";
+        $("port").parentElement.hidden = custom || validPort(mapped);
+        input.parentElement.style.gridColumn =
+          custom || validPort(mapped) ? "1 / -1" : "";
+        $("copy").textContent = "Copy configuration";
+        const port = $("port");
+        port.value = validPort(mapped)
+          ? String(mapped)
+          : (destination?.port ?? "");
+        port.readOnly = validPort(mapped);
+        const hint = $("copyHint");
+        // Without a chosen address, don't send a phone user off to find one
+        // while the one-time token is on screen.
+        let raw = tokenOnly || !input.value;
+        function update() {
+          copyRevision++;
+          $("copy").textContent = raw ? "Copy token" : "Copy configuration";
+          $("jsonMode").setAttribute("aria-pressed", String(!raw));
+          $("tokenMode").setAttribute("aria-pressed", String(raw));
+          $("destination").hidden = tokenOnly;
+          const ip = input.value.trim();
+          const base = custom
+            ? httpsBase(ip)
+            : privateAddress(ip) &&
+                validPort(validPort(mapped) ? mapped : port.value)
+              ? "http://" + ip + ":" + (validPort(mapped) ? mapped : port.value)
+              : "";
+          const valid = !tokenOnly && !!base;
+          $("agentUrlRow").hidden = !valid;
+          $("agentUrl").value = valid ? base + "/mcp" : "";
+          $("setupWarning").textContent = tokenOnly
+            ? "Save the token now. Finish connection setup and restart HA Blood before connecting."
+            : raw
+              ? ""
+              : steps.join(" ");
+          output.hidden = $("copy").disabled = !raw && !valid;
+          output.setAttribute(
+            "aria-label",
+            raw ? "Agent token" : "MCP configuration",
+          );
+          output.rows = raw ? 3 : 5;
+          const note = tokenOnly
+            ? ""
+            : !valid
+              ? custom
+                ? "Enter your dedicated HTTPS hostname, for example mcp.example.com."
+                : !privateAddress(ip)
+                  ? "Enter your Home Assistant device’s Tailscale address for home and away, or its Wi-Fi address for home only."
+                  : "Enter the port shown under Network (1–65535)."
+              : custom
+                ? "Verify " +
+                  base +
+                  " before connecting. Add any gateway credentials separately in your assistant."
+                : ip.startsWith("100.")
+                  ? "Home & away. Verify this address in Tailscale before using this token."
+                  : "Home only. Someone monitoring this network could read your token.";
+          hint.textContent = raw
+            ? "Paste this into your assistant’s token field. Keep your token private. " +
+              (valid || $("route").hidden
+                ? note
+                : "Save it before switching apps. You can get the server URL later from Check connection.")
+            : note;
+          output.value = raw
+            ? token
+            : valid
+              ? JSON.stringify(
+                  {
+                    mcpServers: {
+                      [name]: {
+                        url: base + "/mcp",
+                        headers: { Authorization: "Bearer " + token },
+                      },
+                    },
+                  },
+                  null,
+                  2,
+                )
+              : "";
+        }
+        $("jsonMode").onclick = () => {
+          raw = false;
+          update();
+        };
+        $("tokenMode").onclick = () => {
+          raw = true;
+          update();
+        };
+        port.oninput = input.oninput = update;
+        update();
+        secret.showModal();
+        secret.scrollTop = 0;
+      }
+      async function change(action, grant, destination) {
+        if (pending) return;
+        if (
+          ["rotate", "revoke"].includes(action) &&
+          !confirm(
+            action === "revoke"
+              ? "Revoke this token and delete the agent’s activity?"
+              : "New requests with the old token will be rejected. Work in progress may finish. Continue?",
+          )
+        )
+          return;
+        pending = true;
+        const button = $(
+          action === "rotate" || action === "revoke" ? action : "save",
+        );
+        const original = button.textContent;
+        button.textContent = {
+          create: "Creating…",
+          edit: "Saving…",
+          rotate: "Replacing…",
+          revoke: "Revoking…",
+        }[action];
+        button.setAttribute("aria-busy", "true");
+        $("feedback").textContent = "";
+        const a = selected,
+          started = visibilityRevision;
+        for (const b of dialog.querySelectorAll("button")) b.disabled = true;
+        try {
+          const result = await api({
+            action,
+            id: a?.id,
+            revision: a?.revision,
+            grant,
+          });
+          dialog.close();
+          $("feedback").textContent =
+            { edit: "Changes saved.", revoke: "Agent revoked." }[action] || "";
+          if (result.token) {
+            if (mapped) $("setup").open = false;
+            const visible = !document.hidden && started === visibilityRevision;
+            $("recovery").hidden = visible;
+            if (visible)
+              reveal(grant?.name || a.grant.name, result.token, destination);
+          }
+        } catch (e) {
+          $("warning").textContent = e.message;
+        } finally {
+          pending = false;
+          button.textContent = original;
+          button.removeAttribute("aria-busy");
+          for (const b of dialog.querySelectorAll("button")) b.disabled = false;
+          await refresh();
+        }
+      }
+      // Even a cached response gets one complete turn. Never delay the data.
+      const refreshButton = $("refresh");
+      refreshButton.addEventListener("animationiteration", () => {
+        if (!refreshButton.hasAttribute("aria-busy"))
+          refreshButton.classList.remove("spinning");
+      });
+      refreshButton.onclick = async () => {
+        if (
+          window.matchMedia?.("(prefers-reduced-motion: no-preference)").matches
+        )
+          refreshButton.classList.add("spinning");
+        $("feedback").textContent = "Refreshing…";
+        await refresh();
+        if (
+          !$("refresh").hasAttribute("aria-busy") &&
+          $("feedback").textContent === "Refreshing…"
+        )
+          $("feedback").textContent = $("error").textContent
+            ? ""
+            : "Agents refreshed.";
+      };
+      $("add").onclick = () => edit();
+      editor.onsubmit = (e) => {
+        e.preventDefault();
+        if (!selected && profile.value) {
+          $("transfer").open = true;
+          $("transferStatus").textContent =
+            "Review the pasted settings or clear them before creating an agent.";
+          profile.focus();
+          return;
+        }
+        if (!selected && !tokenOnly && !createDestination()) {
+          $(
+            mode !== "https" && !validPort($("createPort").value)
+              ? "createPort"
+              : "createHost",
+          ).focus();
+          return;
+        }
+        change(
+          selected ? "edit" : "create",
+          {
+            name: $("name").value.trim(),
+            preset: $("preset").value,
+            ...($("preset").value === "read" && $("importNotice").hidden
+              ? {}
+              : {
+                  approval: $("approval").value,
+                  confirm_controls: $("confirm").checked,
+                  timeout: Number($("timeout").value),
+                }),
+            exclude: [
+              ...new Set(
+                $("exclude")
+                  .value.split(/[,\n]/)
+                  .map((s) => s.trim())
+                  .filter(Boolean),
+              ),
+            ],
+          },
+          selected || tokenOnly
+            ? undefined
+            : {
+                host: $("createHost").value.trim(),
+                port: $("createPort").value,
+              },
+        );
+      };
+      $("cancel").onclick = () => dialog.close();
+      dialog.onclose = () => {
+        if (!dialog.open) {
+          profile.value = "";
+          $("includeAll").checked = false;
+          $("includeAll").onchange = null;
+          resetChoice();
+        }
+      };
+      dialog.oncancel = (e) => {
+        if (pending) e.preventDefault();
+      };
+      $("rotate").onclick = () => change("rotate");
+      $("revoke").onclick = () => change("revoke");
+      let copyRevision = 0;
+      function clearToken() {
+        copyRevision++;
+        $("tokenMode").onclick = $("jsonMode").onclick = null;
+        $("config").value = $("agentUrl").value = "";
+        $("port").oninput = $("address").oninput = null;
+      }
+      function hideToken() {
+        clearToken();
+        secret.close();
+      }
+      function leave() {
+        visibilityRevision++;
+        if (dialog.open && selected && $("includeAll").checked) {
+          $("includeAll").checked = false;
+          profile.value = settings(selected.grant);
+          resetChoice();
+        } else if (!selected) {
+          profile.value = "";
+          resetChoice();
+        }
+        if (secret.open) $("recovery").hidden = false;
+        hideToken();
+      }
+      $("done").onclick = hideToken;
+      secret.oncancel = clearToken;
+      secret.onclose = () => {
+        if (!secret.open) clearToken();
+      };
+      window.onpagehide = leave;
+      document.onvisibilitychange = () => {
+        if (document.hidden) leave();
+        else checkReviews();
+      };
+      $("copy").onclick = async () => {
+        if (!secret.open || $("copy").disabled || !$("config").value) return;
+        const revision = ++copyRevision;
+        $("copy").textContent = "Copying…";
+        try {
+          await navigator.clipboard.writeText($("config").value);
+          if (revision === copyRevision) $("copy").textContent = "Copied";
+        } catch {
+          if (revision !== copyRevision) return;
+          $("config").focus();
+          $("config").select();
+          if (copySelection()) {
+            $("copy").textContent = "Copied";
+            return;
+          }
+          $("copyHint").textContent =
+            "Automatic copy is unavailable. Use Copy on the selected text.";
+          $("copy").textContent = "Select and copy";
+        }
+      };
+      refresh();
+      checkReviews();
+      const poll = setInterval(checkReviews, 3000);
+    </script>
+  </body>
+</html>

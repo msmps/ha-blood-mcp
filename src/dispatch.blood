@@ -1,0 +1,576 @@
+namespace green
+
+fn field(args: std.json.Value, key: str) -> str fails { lua.Error } {
+    let value = args.get_view(key) ?? fail lua.Error.host("Missing $key")
+    value.as_str() ?? fail lua.Error.host("Expected string $key")
+}
+
+fn key_part(id: str) -> bool {
+    if id.is_empty() || id.len() > 255 || id.starts_with(".") || id.contains("..") { return false }
+    for i in 0..id.len() {
+        let b = std.text.byte(id, i)
+        if !std.text.is_ascii_alnum(b) && b != 95 && b != 45 && b != 46 { return false }
+    }
+    true
+}
+
+// Lua nil removes a table key, but Core requires all seven nullable fields.
+// Only creation may default them. Updates must explicitly clear each setting.
+fn pipeline_args(input: std.json.Value, create: bool) -> std.json.Value fails { lua.Error } {
+    for key in ["name", "language", "conversation_engine", "conversation_language"] {
+        let _ = field(input, key)?
+    }
+    if !create { let _ = field(input, "pipeline_id")? }
+    let nullable: Vec<str> = ["stt_engine", "stt_language", "tts_engine", "tts_language", "tts_voice", "wake_word_entity", "wake_word_id"]
+    let out = "{"
+    match input {
+        .Object { keys, values } => {
+            for i in 0..keys.len() {
+                let key = keys.get(i)
+                let value = values.get(i)
+                if i > 0 { out.push(",") }
+                out.push(std.json.encode(key))
+                out.push(":")
+                if contains_name(nullable, key) && value.as_bool() == .Some(false) { out.push("null") }
+                else { out.push(value.encode()) }
+            }
+        }
+        _ => fail lua.Error.host("Expected pipeline settings"),
+    }
+    for key in nullable {
+        if input.get_view(key).is_some() { continue }
+        if !create { fail lua.Error.host("Missing $key. Supply the current setting or false to clear it.") }
+        out.push(",\"$key\":null")
+    }
+    out.push("}")
+    std.json.Value.parse(out) ?? fail lua.Error.host("Invalid pipeline settings")
+}
+
+fn ws_message(route: str, args: std.json.Value) -> str fails { lua.Error } {
+    if !args.is_object() || args.get_view("type").is_some() || args.get_view("id").is_some() {
+        fail lua.Error.host("WebSocket type and id are reserved")
+    }
+    let body = args.encode()
+    let tail = std.text.strip_prefix(body, "{") ?? fail lua.Error.host("Expected object")
+    let sep = if args.len() == 0 { "" } else { "," }
+    "{\"id\":1,\"type\":${std.json.encode(route)}$sep$tail"
+}
+
+// Supervisor has a separate API and permission model. Never send a standalone
+// Core user's token to a different origin.
+fn app_path(route: str, args: std.json.Value) -> str fails { lua.Error } {
+    if route == "list" { return "/addons" }
+    let id = field(args, "id")?
+    if !key_part(id) || id == "self" { fail lua.Error.host("Invalid app slug") }
+    // Supervisor serves installs and updates from the store.
+    if route == "install" || route == "update" { return "/store/addons/$id/$route" }
+    "/addons/$id/$route"
+}
+
+// Read Core configuration only for native setpoints, including on replay.
+// Never infer a unit from the number or use a previous request's value.
+fn setpoint(args: std.json.Value) -> bool {
+    let service = field(args, "service") ?? return false
+    service == "climate.set_temperature" || service == "water_heater.set_temperature"
+}
+
+priv fn temperature_unit(home: Home) -> Option<str> needs { http.Client } {
+    let response = request(home, http.ClientRequest.get("${home.base}/config")) ?? return .None
+    let config = response.json<std.json.Value>() ?? return .None
+    let units = config.get_view("unit_system") ?? return .None
+    let unit = (units.get_view("temperature") ?? return .None).as_str() ?? return .None
+    if unit != "°C" && unit != "°F" { return .None }
+    .Some(move unit)
+}
+
+// Core errors can contain configuration, credentials or data supplied by a device.
+// Only return known messages, even if Core supplies an unexpected error code.
+priv fn read_error(name: str, code: str) -> str {
+    if code == "not_found" {
+        if name == "registry.get" { return "No registry entry. Use ha.entities.details for a live state." }
+        if name == "energy.get" { return "Energy preferences not found. Check the Energy dashboard setup." }
+        if name == "calendar.list" { return "Calendar endpoint unavailable. Check the calendar integration." }
+        return "HA resource not found. Check the ID and integration."
+    }
+    if code == "invalid_format" || code == "service_validation_error" { return "Invalid HA arguments. Check the required fields." }
+    if code == "unauthorized" || code == "not_allowed" { return "Home Assistant denied this read." }
+    if code == "unknown_command" || code == "not_supported" { return "Command unavailable. Check the integration and HA version." }
+    if code == "timeout" { return "Home Assistant read timed out." }
+    "Home Assistant read failed."
+}
+
+// SDK metadata belongs in the approval, never in Core's WebSocket schema.
+// Filter top-level keys only. Nested dashboard card settings pass through.
+priv fn config_message(item: Op, args: std.json.Value) -> str fails { lua.Error } {
+    if item.name == "dashboards.save" && !args.get_view("config").is_some() { fail lua.Error.host("Missing config") }
+    let reading = is_read(item)
+    let message = "{\"id\":1,\"type\":${std.json.encode(item.route)}"
+    match args {
+        .Object { keys, values } => {
+            for i in 0..keys.len() {
+                let key = keys.get(i)
+                if reading && key == "versioned" { continue }
+                if (item.name == "dashboards.get" || item.name == "dashboards.patch") && key == "path" { continue }
+                if item.name == "dashboards.patch" && (key == "value" || key == "op") { continue }
+                if (item.name == "dashboards.restore" || item.name == "energy.restore") && key == "backup" { continue }
+                if !reading && key == "if_revision" { continue }
+                let valid = match item.name {
+                    "dashboards.get" => key == "url_path" || key == "force",
+                    "dashboards.save" => key == "url_path" || key == "config",
+                    "dashboards.clear" | "dashboards.patch" | "dashboards.restore" => key == "url_path",
+                    "energy.save" => contains_name(["energy_sources", "device_consumption", "device_consumption_water", "device_consumption_gas"], key),
+                    _ => false,
+                }
+                if !valid { fail lua.Error.host("Unexpected configuration argument") }
+                message.push(",${std.json.encode(key)}:${values.get(i).encode()}")
+            }
+        }
+        _ => fail lua.Error.host("Expected configuration arguments"),
+    }
+    message.push("}")
+    move message
+}
+
+const ENERGY_TARGET: str = r#"{"id":1,"type":"energy/get_prefs"}"#
+
+// Core merges supplied lists. A partial snapshot cannot undo a later change.
+fn check_energy_copy(data: std.json.Value) fails { lua.Error } {
+    let error = "Unsupported energy preferences. No change made."
+    if !data.is_object() || data.len() != 4 { fail lua.Error.host(error) }
+    for name in ["energy_sources", "device_consumption", "device_consumption_water", "device_consumption_gas"] {
+        if !(data.get_view(name) ?? fail lua.Error.host(error)).is_array() { fail lua.Error.host(error) }
+    }
+}
+
+// The read request also identifies the resource in the revision. Identical
+// dashboards at different paths must not accept each other's revisions.
+priv fn config_target(item: Op, args: std.json.Value) -> str fails { lua.Error } {
+    if item.name.starts_with("energy.") { return ENERGY_TARGET }
+    let path = if args.get_view("url_path").is_some() {
+        ",\"url_path\":${std.json.encode(field(args, "url_path")?)}"
+    } else { "" }
+    "{\"id\":1,\"type\":\"lovelace/config\",\"force\":true${path}}"
+}
+
+priv fn ws_revision(target: str, config: std.json.Value) -> str fails { lua.Error } {
+    if !config.is_object() { fail lua.Error.host("Expected configuration object") }
+    std.enc.hex_str(std.crypto.sha256("$target\n${config.encode()}"))
+}
+
+priv fn versioned_result(result: std.json.Value, hash: str) -> lua.Value fails { lua.Error } {
+    .Table([
+        lua.Entry { key: lua.Value.from_str("revision"), value: lua.Value.from_str(hash) },
+        lua.Entry { key: lua.Value.from_str("config"), value: from_json(result)? },
+    ])
+}
+
+// A conditional mutation spends one additional request after the exact action
+// is approved. Do not send the revision or the old configuration to Core.
+priv fn check_revision(home: Home, url: str, expected: str, budget: std.sync.Shared<std.sync.Mutex<Budget>>, websocket: bool = false) -> (std.json.Value, str)
+    needs { http.Client, Socket, std.sys.Clock } fails { lua.Error } {
+    let deadline = std.sync.Shared.with_mutex(budget, { mut b =>
+        if b.calls >= 8 { return 0 }
+        b.calls += 1
+        b.deadline
+    })
+    let now = std.sys.Clock.now()
+    if now >= deadline || now >= home.review_deadline { fail lua.Error.host("No budget for revision check") }
+    let unavailable = "Cannot verify revision. No change made."
+    let document = std.json.Value.Null
+    let raw = ""
+    let actual = if websocket {
+        let reply = Socket.send(home.base, home.secret, url) ?? fail lua.Error.host(unavailable)
+        match move reply {
+            .Value(value) => {
+                document = move value
+                ws_revision(url, document)?
+            }
+            .Rejected(code) => {
+                let absent = if url == ENERGY_TARGET { "not_found" } else { "config_not_found" }
+                if code != absent || (expected != "missing" && !expected.is_empty()) { fail lua.Error.host(unavailable) }
+                "missing"
+            }
+        }
+    } else {
+        let current = core_response(home, http.ClientRequest.get(url)) ?? fail lua.Error.host(unavailable)
+        if current.status == 404 && (expected == "missing" || (home.native && expected.is_empty())) {
+            // A proxy error or unknown endpoint must never count as an absent record.
+            let error = current.json<std.json.Value>() ?? fail lua.Error.host(unavailable)
+            if error.len() != 1 || (error.get_view("message") ?? fail lua.Error.host(unavailable)).as_str() != .Some("Resource not found") {
+                fail lua.Error.host(unavailable)
+            }
+            "missing"
+        } else {
+            if current.status != 200 { fail lua.Error.host(unavailable) }
+            if home.native {
+                if current.bytes().len() > 500_000 { fail lua.Error.host("Configuration exceeds 500000 backup bytes. No change made.") }
+                let value = current.json<std.json.Value>() ?? fail lua.Error.host(unavailable)
+                if !value.is_object() { fail lua.Error.host(unavailable) }
+                raw = current.text() ?? fail lua.Error.host(unavailable)
+            }
+            std.enc.hex_str(std.crypto.sha256(current.bytes()))
+        }
+    }
+    if !expected.is_empty() && actual != expected {
+        fail lua.Error.host("Configuration changed. Read the latest version before editing.")
+    }
+    let checked = std.sys.Clock.now()
+    if checked >= deadline || checked >= home.review_deadline { fail lua.Error.host("Revision check timed out. No change made.") }
+    (move document, move raw)
+}
+
+fn invoke(home: Home, item: Op, args: std.json.Value, budget: std.sync.Shared<std.sync.Mutex<Budget>>, unit: Option<str> = .None) -> lua.Value
+    needs { http.Client, Socket, std.sys.Clock, std.sys.Fs } fails { lua.Error } {
+    if !permitted(item, home.options) || !args.is_object() { fail lua.Error.host("Denied by policy or invalid arguments") }
+    if item.name == "pipelines.create" || item.name == "pipelines.update" {
+        return invoke_checked(home, item, pipeline_args(args, item.name == "pipelines.create")?, budget, unit)?
+    }
+    invoke_checked(home, item, args, budget, unit)?
+}
+
+priv fn invoke_checked(home: Home, item: Op, args: std.json.Value, budget: std.sync.Shared<std.sync.Mutex<Budget>>, unit: Option<str>) -> lua.Value
+    needs { http.Client, Socket, std.sys.Clock, std.sys.Fs } fails { lua.Error } {
+    if item.name == "todo.remove_completed" {
+        let id = field(args, "entity_id")?
+        if args.len() != 1 || !id.starts_with("todo.") || !entity_id(id) || excluded(id, home.options) {
+            fail lua.Error.host("Expected one allowed todo entity_id")
+        }
+    }
+    if is_helper(item) { check_helper(item, args)? }
+    if item.name == "backups.status" && args.len() != 0 { fail lua.Error.host("Expected backups.status{}") }
+    if item.name == "jobs.status" {
+        return native_jobs(home, args) ?? fail lua.Error.host("Supervisor jobs unavailable. Use {} or a current 32-character hex job id.")
+    }
+    if home.native && (item.name == "system.stats" || item.name == "apps.stats") {
+        return native_stats(home, item.name == "system.stats", args) ??
+            fail lua.Error.host("Stats unavailable. Check Supervisor permissions or request one running app by id (max 16 per batch).")
+    }
+    let method = item.method
+    let ws_get = method == .Ws && (item.name == "dashboards.get" || item.name == "energy.get")
+    let rest_edit = method == .Restore || ((method == .Edit || method == .Delete) && item.route.ends_with("/config/"))
+    if is_recovery(item) {
+        if !home.native || home.preset != "administrator" { fail lua.Error.host("Standalone Administrator required") }
+        if method == .Copies {
+            let id = field(args, "id")?
+            if !key_part(id) || args.len() != 1 { fail lua.Error.host("Expected configuration id") }
+            return recovery_list("${item.route}$id")?
+        }
+        if item.name == "energy.backups" {
+            if args.len() != 0 { fail lua.Error.host("Expected no arguments") }
+            return recovery_list(ENERGY_TARGET)?
+        }
+        if item.name == "dashboards.backups" {
+            if args.len() > 1 || (args.len() == 1 && !args.get_view("url_path").is_some()) { fail lua.Error.host("Expected optional url_path") }
+            return recovery_list(config_target(item, args)?)?
+        }
+    }
+    let restore = item.name == "energy.restore" || item.name == "dashboards.restore" || method == .Restore
+    let patch = item.name == "dashboards.patch"
+    let project = item.name == "dashboards.get" && args.get_view("path").is_some()
+    let ws_edit = method == .Ws && (restore || patch || item.name == "dashboards.save" || item.name == "dashboards.clear" || item.name == "energy.save")
+    let response_requested = false
+    let versioned = false
+    let revision = ""
+    if method == .Fetch || ws_get {
+        let count: u64 = 1
+        if args.get_view("versioned") is .Some(flag) {
+            count += 1
+            versioned = flag.as_bool() ?? fail lua.Error.host("Expected boolean versioned")
+        }
+        if !ws_get && args.len() != count {
+            fail lua.Error.host("Expected id and optional versioned")
+        }
+    } else if ws_edit || rest_edit {
+        let count: u64 = if method == .Edit || method == .Restore { 2 } else { 1 }
+        if args.get_view("if_revision").is_some() {
+            revision = field(args, "if_revision")?
+            // A first save shares the post-approval read with recovery. Never
+            // accept absence for a patch, deletion or Energy restore.
+            let can_create = method == .Edit || method == .Restore || item.name == "dashboards.restore" ||
+                item.name == "dashboards.save" || item.name == "energy.save"
+            if !(can_create && revision == "missing") && digest_of(revision).is_none() {
+                fail lua.Error.host("Expected revision from versioned read")
+            }
+            count += 1
+        }
+        if !revision.is_empty() || (home.native && rest_edit) {
+            let group = item.name.split(".").get(0) ?? fail lua.Error.host("Invalid configuration group")
+            if !permitted(op("$group.get", if ws_edit { .Ws } else { .Fetch }, item.route, ""), home.options) { fail lua.Error.host("Read permission required") }
+        }
+        if !ws_edit && args.len() != count { fail lua.Error.host("Unexpected configuration argument. Use if_revision for edits.") }
+    } else if args.get_view("if_revision").is_some() {
+        fail lua.Error.host("Revision checks unavailable for this operation")
+    }
+    let backup = if restore {
+        let id = field(args, "backup")?
+        if digest_of(id).is_none() || revision.is_empty() { fail lua.Error.host("Expected backup and if_revision") }
+        id
+    } else { "" }
+    if method == .Ws {
+        let edit = DashboardEdit.Read
+        if patch || project {
+            let path = dashboard_path(args)?
+            if args.get_view("url_path").is_some() { let _ = field(args, "url_path")? }
+            if patch {
+                if revision.is_empty() { fail lua.Error.host("Dashboard patch requires if_revision") }
+                edit = dashboard_edit(args, path)?
+            }
+        }
+        let protect = home.native && ws_edit
+        let msg = if ws_get || ws_edit { config_message(item, args)? } else { ws_message(item.route, args)? }
+        if authorize(home, item, args, budget)? {
+            if protect || !revision.is_empty() {
+                let target = config_target(item, args)?
+                let (current, _) = check_revision(home, target, revision, budget, true)?
+                if protect && target == ENERGY_TARGET && !current.is_null() { check_energy_copy(current)? }
+                let body = if protect && !current.is_null() { current.encode() } else { "" }
+                let updated = if patch {
+                    dashboard_select(move current, dashboard_path(args)?, edit)?.encode()
+                } else { "" }
+                if protect {
+                    let saved = recovery_prepare(target, body, backup)?
+                    if restore { updated = move saved }
+                }
+                if item.name == "energy.restore" {
+                    let copy = std.json.Value.parse(updated) ?? fail lua.Error.host("Invalid energy backup")
+                    check_energy_copy(copy)?
+                    msg = config_message(op("energy.save", .Ws, item.route, ""), copy)?
+                } else if patch || restore {
+                    let header = std.text.strip_suffix(msg, "}") ?? fail lua.Error.host("Invalid command")
+                    msg = "${header},\"config\":${updated}}"
+                }
+                let now = std.sys.Clock.now()
+                if now >= home.review_deadline || std.sync.Shared.with_mutex(budget, { b => now >= b.deadline }) {
+                    fail lua.Error.host("Configuration check timed out. No change made.")
+                }
+            }
+            std.sync.Shared.with_mutex(budget, { mut b => b.dirty = true })
+        }
+        let reply = Socket.send(home.base, home.secret, msg) ?? fail lua.Error.host("HA WebSocket failed. Check state before retrying writes.")
+        // Core rejects an unknown command before running it, so one resend is safe.
+        if item.name.starts_with("hacs.") {
+            let unknown = if reply is .Rejected(code) { code == "unknown_command" } else { false }
+            if unknown {
+                reserve_call(budget, home.review_deadline)?
+                let legacy = ws_message(legacy_hacs_route(item.route), args)?
+                reply = Socket.send(home.base, home.secret, legacy) ?? fail lua.Error.host("HA WebSocket failed. Check state before retrying writes.")
+            }
+        }
+        match move reply {
+            .Value(value) => {
+                if is_helper(item) { return helper_result(value)? }
+                if item.name == "backups.status" {
+                    return backup_status(value) ?? fail lua.Error.host("Backup manager status unavailable")
+                }
+                if project {
+                    let hash = if versioned { ws_revision(config_target(item, args)?, value)? } else { "" }
+                    let selected = dashboard_select(move value, dashboard_path(args)?, .Read)?
+                    if versioned { return versioned_result(selected, hash)? }
+                    return from_json(selected)?
+                }
+                if versioned { return versioned_result(value, ws_revision(config_target(item, args)?, value)?)? }
+                let diagnostic = match item.name {
+                    "system.health" | "traces.get" | "traces.list" | "devices.list" | "registry.get" |
+                    "registry.list" | "issues.list" | "backups.list" | "backups.details" => true,
+                    _ => false,
+                }
+                return from_json(value, 0, diagnostic)?
+            }
+            .Rejected(code) => {
+                if code == "warning_not_accepted" {
+                    fail lua.Error.host("The Home Assistant user behind HA Blood has not accepted the Marketplace warning. No change made.")
+                }
+                if !is_read(item) { fail lua.Error.host("HA rejected this command. Check state before retrying.") }
+                fail lua.Error.host(read_error(item.name, code))
+            }
+        }
+    }
+    let url = "${home.base}${item.route}"
+    let body = "{}"
+    if item.name == "apps.stats" && args.len() > 0 {
+        let id = field(args, "id")?
+        if args.len() != 1 || !stats_slug(id) { fail lua.Error.host("Expected one app slug") }
+        url.push("/$id")
+    } else if method == .App {
+        if !home.supervisor { fail lua.Error.host("Supervisor app permissions required") }
+        url = "http://supervisor${app_path(item.route, args)?}"
+        if item.route == "options" {
+            let data = args.get_view("data") ?? fail lua.Error.host("Missing options")
+            if !data.is_object() { fail lua.Error.host("Expected options object") }
+            body = data.encode()
+        }
+    } else if method == .Service {
+        if home.native && setpoint(args) && unit.is_none() { fail lua.Error.host("Temperature unit required") }
+        let service = field(args, "service")?
+        if !entity_id(service) { fail lua.Error.host("Invalid service") }
+        url.push(std.text.replace(service, ".", "/"))
+        let data = args.get_view("data") ?? fail lua.Error.host("Missing service data")
+        if !data.is_object() { fail lua.Error.host("Expected service data object") }
+        let fahrenheit = if unit is .Some(value) { value == "°F" } else { home.fahrenheit }
+        let allowed = false
+        if home.options.allow is .Some(grants) {
+            for grant in grants {
+                if grant == "service:$service" || grant == "service:*" { allowed = true }
+                if grant == "service:routine" && args.len() == 2 && simple_control(service, data, home.options.control, fahrenheit) {
+                    let target = field(data, "entity_id")?
+                    allowed = !excluded(target, home.options)
+                }
+            }
+        }
+        if !allowed { fail lua.Error.host("Service denied") }
+        // A service can return arbitrary household data, beyond its target.
+        if args.get_view("return_response") is .Some(flag) {
+            response_requested = flag.as_bool() ?? fail lua.Error.host("Expected boolean return_response")
+            if response_requested {
+                if !contains_name(home.options.allow ?? [], "service:*") ||
+                    !contains_name(home.options.read, "*") || !(home.options.exclude ?? []).is_empty() {
+                    fail lua.Error.host("Service response requires unrestricted Administrator")
+                }
+                url.push("?return_response")
+            }
+        }
+        body = data.encode()
+    } else if method == .Control {
+        let action = std.json.decode<Action>(args.encode()) ?? fail lua.Error.host("Expected entity_id and power")
+        if excluded(action.entity_id, home.options) || !writable(action.entity_id, home.options.control) ||
+            (action.power != "on" && action.power != "off") { fail lua.Error.host("Denied by device policy") }
+        let domain = action.entity_id.split(".").get(0) ?? fail lua.Error.host("Invalid entity")
+        url = "${home.base}/services/$domain/turn_${action.power}"
+        body = std.json.encode(Target { entity_id: action.entity_id.clone() })
+    } else if method == .History {
+        // One hidden or ungranted ID rejects the whole request before Core sees it.
+        let filter = ""
+        for id in history_ids(args)? {
+            if !entity_id(id) || excluded(id, home.options) || !visible(id, home.options.read) { fail lua.Error.host("Entity outside read policy") }
+            if !filter.is_empty() { filter.push(",") }
+            filter.push(id)
+        }
+        url = history_url(url, filter, args)?
+    } else if method == .Entity || method == .Image || method == .Calendar {
+        let id = field(args, "entity_id")?
+        if !entity_id(id) || excluded(id, home.options) || !visible(id, home.options.read) { fail lua.Error.host("Entity outside read policy") }
+        if method == .Image && id.starts_with("image.") {
+            // Image entities have their own HA proxy. Same policy and limits as cameras.
+            url = "${home.base}/image_proxy/$id"
+        } else { url.push(id) }
+        if method == .Calendar {
+            url.push("?start=")
+            std.enc.push_percent(mut url, field(args, "start")?, .Form)
+            url.push("&end=")
+            std.enc.push_percent(mut url, field(args, "end")?, .Form)
+        }
+    } else if method == .Fetch || method == .Edit || method == .Delete || method == .Restore || method == .Event {
+        let id = field(args, "id")?
+        if !key_part(id) { fail lua.Error.host("Invalid configuration key") }
+        url.push(id)
+        if method == .Edit || method == .Event {
+            let data = args.get_view("data") ?? fail lua.Error.host("Missing data")
+            if !data.is_object() { fail lua.Error.host("Expected data object") }
+            body = data.encode()
+        }
+    } else if method == .Post || method == .Text { body = args.encode() }
+    else if method != .Get && method != .Log { fail lua.Error.host("Unknown route") }
+    let reading = is_read(item)
+    let _ = authorize(home, item, args, budget, unit)?
+    if rest_edit && (home.native || !revision.is_empty()) {
+        let (_, previous) = check_revision(home, url, revision, budget)?
+        if home.native {
+            if previous.is_empty() && method == .Delete { fail lua.Error.host("Configuration already missing") }
+            let id = field(args, "id")?
+            let target = "${item.route}$id"
+            let saved = recovery_prepare(target, previous, backup)?
+            if method == .Restore { body = move saved }
+            let now = std.sys.Clock.now()
+            if now >= home.review_deadline || std.sync.Shared.with_mutex(budget, { b => now >= b.deadline }) {
+                fail lua.Error.host("Configuration check timed out. No change made.")
+            }
+        }
+    }
+    if !reading { std.sync.Shared.with_mutex(budget, { mut b => b.dirty = true }) }
+    let req = if reading {
+        http.ClientRequest.get(url)
+    } else if method == .Delete { http.ClientRequest.delete(url) }
+    else { http.ClientRequest.post(url).with_text_body(body) }
+    let failure = if item.name == "apps.stats" || item.name == "system.stats" {
+        "Stats unavailable. Check Supervisor and the running app slug. For more than 16 apps, request one by id."
+    } else { "HA request failed. Check state before retrying writes." }
+    let response = core_response(home, move req) ?? fail lua.Error.host(failure)
+    if !response.is_ok() {
+        if !reading || item.name == "apps.stats" || item.name == "system.stats" { fail lua.Error.host(failure) }
+        let code = match response.status {
+            400 => "invalid_format", 401 => "unauthorized", 403 => "not_allowed", 404 => "not_found",
+            408 => "timeout", 504 => "timeout", _ => "unknown",
+        }
+        fail lua.Error.host(read_error(item.name, code))
+    }
+    if method == .Control { return .Bool(true) }
+    if method == .Image {
+        let mime = response.header("Content-Type") ?? ""
+        if (mime != "image/jpeg" && mime != "image/png") || response.bytes().len() > 1_500_000 {
+            fail lua.Error.host("Expected JPEG or PNG under 1.5 MB")
+        }
+        let data = std.enc.base64_str(response.bytes(), .Standard)
+        std.sync.Shared.with_mutex(budget, { mut b => b.picture = .Some(.Image { data_base64: data.clone(), mime_type: mime.clone() }) })
+        return .Bool(true)
+    }
+    if method == .Text || method == .Log {
+        let text = response.text() ?? fail lua.Error.host("Invalid text")
+        if method == .Log { return lua.Value.from_str(log_result(text, args)?) }
+        return lua.Value.from_str(text)
+    }
+    if !versioned && response.bytes().len() == 0 { return .Bool(true) }
+    let result = response.json<std.json.Value>() ?? fail lua.Error.host("Expected JSON")
+    if versioned && !result.is_object() { fail lua.Error.host("Expected configuration object") }
+    if versioned { return versioned_result(result, std.enc.hex_str(std.crypto.sha256(response.bytes())))? }
+    if response_requested {
+        let changed = result.get_view("changed_states") ?? fail lua.Error.host("Missing changed_states")
+        let payload = result.get_view("service_response") ?? fail lua.Error.host("Missing service_response")
+        return .Table([
+            lua.Entry { key: lua.Value.from_str("changed_states"), value: service_states(changed, home.options)? },
+            lua.Entry { key: lua.Value.from_str("service_response"), value: from_json(payload, 1, true)? },
+        ])
+    }
+    // Named service shortcuts return the same changed-state array as services.call.
+    if method == .Service || (method == .Post && item.route.starts_with("/services/")) {
+        return service_states(result, home.options)?
+    }
+    let diagnostic = item.name == "system.config" || item.name == "integrations.list"
+    from_json(result, 0, diagnostic || method == .Entity || method == .History)?
+}
+
+struct Budget { proposal: Option<Proposal> = .None, consumed: bool = false, review: bool = false, picture: Option<mcp.Content> = .None, calls: u64 = 0, dirty: bool = false, deadline: u64 }
+
+priv fn reserve_call(budget: std.sync.Shared<std.sync.Mutex<Budget>>, review_deadline: u64)
+    needs { std.sys.Clock } fails { lua.Error } {
+    let now = std.sys.Clock.now()
+    let allowed = std.sync.Shared.with_mutex(budget, { mut b =>
+        if b.calls >= 8 || now >= b.deadline || now >= review_deadline { return false }
+        b.calls += 1
+        true
+    })
+    if !allowed { fail lua.Error { kind: .Limit, message: "SDK request budget exhausted" } }
+}
+
+layer Sdk(home: Home, budget: std.sync.Shared<std.sync.Mutex<Budget>>): lua.Host
+    needs { http.Client, Socket, std.sys.Clock, std.sys.Fs } {
+    fn print(_line: str) {}
+    fn call(_name: str, args: [lua.Value]) -> Vec<lua.Value> fails { lua.Error } {
+        if args.len() != 2 { fail lua.Error.host("Expected function name and options") }
+        let name = args[0].to_str() ?? fail lua.Error.host("Expected function name")
+        reserve_call(budget, home.review_deadline)?
+        for item in registry(name) {
+            if item.name != name || !permitted(item, home.options) { continue }
+            let options = std.json.Value.parse(json_of(args[1])?) ?? fail lua.Error.host("Invalid arguments")
+            if home.native && item.method == .Service && setpoint(options) {
+                let unit = temperature_unit(home) ?? fail lua.Error.host("Cannot verify Home Assistant temperature unit")
+                let checked = std.sys.Clock.now()
+                if checked >= home.review_deadline || std.sync.Shared.with_mutex(budget, { b => checked >= b.deadline }) {
+                    fail lua.Error.host("Temperature check timed out")
+                }
+                return [invoke(home, item, options, budget, .Some(move unit))?]
+            }
+            return [invoke(home, item, options, budget)?]
+        }
+        fail lua.Error.host("Function unavailable or denied")
+    }
+}

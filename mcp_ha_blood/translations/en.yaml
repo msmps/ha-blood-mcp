@@ -1,0 +1,2 @@
+network:
+  9587/tcp: Enter 9587 to let assistants connect. Use a trusted network only. HTTP sends tokens without encryption.

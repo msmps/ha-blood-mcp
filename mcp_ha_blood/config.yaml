@@ -1,0 +1,22 @@
+name: HA Blood
+slug: mcp_ha_blood
+description: Connect AI assistants to Home Assistant with scoped access and approvals.
+version: "0.13.2"
+arch: [aarch64, amd64]
+startup: application
+boot: manual
+init: false
+homeassistant_api: true
+hassio_api: true
+hassio_role: manager
+ingress: true
+ingress_port: 9585
+panel_admin: true
+panel_title: HA Blood
+panel_icon: mdi:shield-key-outline
+ports:
+  9587/tcp: null
+ports_description:
+  9587/tcp: Map to 9587 only on a trusted network. Bearer tokens travel over HTTP.
+options: {}
+schema: {}

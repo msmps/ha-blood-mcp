@@ -1,0 +1,76 @@
+namespace green
+
+// Private to this installation. Only the serialized MCP listener touches this
+// file. Keep the snapshots off the request hot path and out of the Lua VM.
+priv fn recovery_file(target: str) -> str {
+    if target == ENERGY_TARGET { return "/data/private/energy.json" }
+    if target.starts_with("/config/") { return "/data/private/config.json" }
+    "/data/private/dashboards.json"
+}
+priv const RECOVERY_LIMIT: u64 = 5_100_000
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+struct ConfigCopy { target: str, revision: str, saved_ms: i64, body: str }
+
+priv fn recovery_load(target: str) -> Vec<ConfigCopy> needs { std.sys.Fs } fails { lua.Error } {
+    let error = "Cannot read recovery file. No change made."
+    if !(std.sys.Fs.exists(recovery_file(target)) ?? fail lua.Error.host(error)) { return [] }
+    let data = std.sys.Fs.read_regular_bounded_nofollow(recovery_file(target), RECOVERY_LIMIT) ?? fail lua.Error.host(error)
+    let raw = std.text.from_utf8_slice(data.view_of()) ?? fail lua.Error.host(error)
+    let entries = std.json.decode<Vec<ConfigCopy>>(raw) ?? fail lua.Error.host(error)
+    if entries.len() > 5 { fail lua.Error.host(error) }
+    for entry in entries {
+        if entry.body.len() > 500_000 || std.enc.hex_str(std.crypto.sha256("${entry.target}\n${entry.body}")) != entry.revision {
+            fail lua.Error.host(error)
+        }
+    }
+    move entries
+}
+
+fn recovery_list(target: str) -> lua.Value needs { std.sys.Fs } fails { lua.Error } {
+    let entries = recovery_load(target)?
+    let rows: Vec<lua.Entry> = []
+    for entry in entries {
+        if entry.target != target { continue }
+        let row: lua.Value = .Table([
+            lua.Entry { key: lua.Value.from_str("backup"), value: lua.Value.from_str(entry.revision) },
+            lua.Entry { key: lua.Value.from_str("saved_ms"), value: .Num(entry.saved_ms.to_f64()) },
+        ])
+        rows.push(lua.Entry { key: .Num((rows.len() + 1).to_f64()), value: move row })
+    }
+    .Table(move rows)
+}
+
+// Resolve the requested backup before rotating the list. A restore itself
+// preserves the version it is about to replace, so it can be undone.
+fn recovery_prepare(target: str, body: str, restore: str) -> str needs { std.sys.Fs, std.sys.Clock } fails { lua.Error } {
+    if body.len() > 500_000 { fail lua.Error.host("Configuration exceeds 500000 backup bytes. No change made.") }
+    let entries = recovery_load(target)?
+    let replacement = ""
+    if !restore.is_empty() {
+        for entry in entries {
+            if entry.target == target && entry.revision == restore {
+                let value = std.json.Value.parse(entry.body) ?? fail lua.Error.host("Invalid configuration backup")
+                if !value.is_object() { fail lua.Error.host("Invalid configuration backup") }
+                replacement = entry.body.clone()
+                break
+            }
+        }
+        if replacement.is_empty() { fail lua.Error.host("Backup unavailable for this target. List backups again.") }
+    }
+    if body.is_empty() { return move replacement }
+    let revision = std.enc.hex_str(std.crypto.sha256("$target\n$body"))
+    if !entries.is_empty() && entries[0].revision == revision { return move replacement }
+    let next: Vec<ConfigCopy> = [ConfigCopy { target: target.clone(), revision: revision.clone(),
+        body: body.clone(), saved_ms: std.sys.Clock.wall().ns / 1_000_000 }]
+    for entry in entries {
+        if next.len() >= 5 { break }
+        if entry.revision != revision { next.push(entry.clone()) }
+    }
+    let json = std.json.encode(next)
+    if json.len() > RECOVERY_LIMIT || (try std.sys.Fs.write(recovery_file(target), std.bytes.of_str(json))).is_err() {
+        fail lua.Error.host("Cannot save configuration backup. No change made.")
+    }
+    move replacement
+}

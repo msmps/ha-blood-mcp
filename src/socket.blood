@@ -1,0 +1,50 @@
+namespace green
+
+enum SocketReply { Value(std.json.Value), Rejected(str) }
+
+shareable service Socket {
+    fn send(base: str, secret: str, message: str) -> Option<SocketReply>
+}
+
+fn receive(mut conn: http.WsConn, deadline: u64) -> Option<std.json.Value>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    for _ in 0..8 {
+        let event = conn.next_event(deadline) ?? return .None
+        if event is .Some(.Message(.Text(text))) {
+            return .Some(std.json.Value.parse(text) ?? return .None)
+        }
+        if event is .None { return .None }
+    }
+    .None
+}
+
+layer CoreSocket: Socket needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup } {
+    fn send(base: str, secret: str, message: str) -> Option<SocketReply> {
+        let suffix = std.text.strip_prefix(base, "http") ?? return .None
+        let cfg = http.WsDialConfig { allow_insecure: true, allow_private_ips: true, connect_timeout_ms: 2500 }
+        let deadline = std.sys.Clock.now() + 5_000_000_000
+        let conn = http.WsConn.connect("ws$suffix/websocket", [], .None, cfg) ?? return .None
+        defer conn.abort()
+        let hello = receive(mut conn, deadline) ?? return .None
+        if (hello.get("type") ?? return .None).as_str() != .Some("auth_required") { return .None }
+        let auth = "{\"type\":\"auth\",\"access_token\":${std.json.encode(secret)}}"
+        conn.send_text(auth, deadline) ?? return .None
+        let ok = receive(mut conn, deadline) ?? return .None
+        if (ok.get("type") ?? return .None).as_str() != .Some("auth_ok") { return .None }
+        conn.send_text(message, deadline) ?? return .None
+        let reply = receive(mut conn, deadline) ?? return .None
+        if (reply.get("id") ?? return .None).as_u64() != .Some(1) ||
+            (reply.get("type") ?? return .None).as_str() != .Some("result") { return .None }
+        if !((reply.get("success") ?? return .None).as_bool() ?? return .None) {
+            let error = reply.get("error") ?? return .None
+            let code = (error.get("code") ?? return .None).as_str() ?? return .None
+            return .Some(.Rejected(move code))
+        }
+        if message.starts_with(r#"{"id":1,"type":"system_health/info""#) {
+            let event = receive(mut conn, deadline) ?? return .None
+            let initial = event.get("event") ?? return .None
+            return .Some(.Value(initial.get("data") ?? return .None))
+        }
+        .Some(.Value(reply.get("result") ?? return .None))
+    }
+}

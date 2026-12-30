@@ -1,0 +1,87 @@
+namespace green
+
+// Keep the full document in Core's JSON representation. Only the requested
+// subtree crosses the Lua boundary, where nulls and empty lists lose type.
+fn dashboard_path(args: std.json.Value) -> std.json.Value fails { lua.Error } {
+    let path = args.get("path") ?? fail lua.Error.host("Missing dashboard path")
+    if !path.is_array() || path.len() < 2 || path.len() > 24 ||
+        (path.at_view(0) ?? fail lua.Error.host("Missing view")).as_str() != .Some("views") {
+        fail lua.Error.host("Expected path={'views',1,...} with up to 24 keys or indices")
+    }
+    for i in 1..path.len() {
+        let step = path.at_view(i) ?? fail lua.Error.host("Invalid path")
+        if i != 1 && step.is_str() { continue }
+        if (step.as_u64() ?? 0) == 0 { fail lua.Error.host("Use one-based dashboard indices") }
+    }
+    move path
+}
+
+enum DashboardEdit { Read, Replace(std.json.Value), Insert(std.json.Value), Remove }
+
+fn dashboard_edit(args: std.json.Value, path: std.json.Value) -> DashboardEdit fails { lua.Error } {
+    let op = if args.get_view("op").is_some() { field(args, "op")? } else { "replace" }
+    if op == "replace" {
+        return .Replace(args.get("value") ?? fail lua.Error.host("Missing replacement value"))
+    }
+    if op != "insert" && op != "remove" { fail lua.Error.host("Expected op=replace, insert or remove") }
+    let n = path.len()
+    if n < 4 || (path.at_view(n - 2) ?? fail lua.Error.host("Missing cards")).as_str() != .Some("cards") ||
+        (path.at_view(n - 1) ?? fail lua.Error.host("Missing index")).as_u64().is_none() {
+        fail lua.Error.host("Insert and remove require a path ending in 'cards' and a one-based index")
+    }
+    if op == "remove" {
+        if args.get_view("value").is_some() { fail lua.Error.host("Omit value when removing a card") }
+        return .Remove
+    }
+    let card = args.get("value") ?? fail lua.Error.host("Missing card value")
+    if field(card, "type")?.trim().is_empty() { fail lua.Error.host("Missing card type") }
+    .Insert(move card)
+}
+
+fn dashboard_select(move node: std.json.Value, path: std.json.Value, edit: DashboardEdit, depth: u64 = 0)
+    -> std.json.Value fails { lua.Error } {
+    if depth == path.len() {
+        if edit is .Replace(value) { return value.clone() }
+        if !(edit is .Read) { fail lua.Error.host("Expected a card list") }
+        return move node
+    }
+    let missing = "Dashboard path does not exist"
+    let step = path.at_view(depth) ?? fail lua.Error.host(missing)
+    match move node {
+        .Object { keys, values } => {
+            let key = step.as_str() ?? fail lua.Error.host(missing)
+            for i in 0..keys.len() {
+                if keys.get(i) != key { continue }
+                let child = std.mem.replace(mut values[i], .Null)
+                let result = dashboard_select(move child, path, edit, depth + 1)?
+                if edit is .Read { return move result }
+                values[i] = move result
+                return .Object { keys: move keys, values: move values }
+            }
+            fail lua.Error.host(missing)
+        }
+        .List { items } => {
+            let index = step.as_u64() ?? fail lua.Error.host(missing)
+            let size = items.len()
+            if index == 0 { fail lua.Error.host(missing) }
+            if depth + 1 == path.len() && edit is .Insert(card) {
+                if index > size + 1 { fail lua.Error.host("Insert at an existing card or one past the end") }
+                items.push(card.clone())
+                for i in 0..(size + 1 - index) { items.swap(size - i, size - i - 1) }
+                return .List { items: move items }
+            }
+            if index > size { fail lua.Error.host(missing) }
+            if depth + 1 == path.len() && edit is .Remove {
+                for i in index..size { items.swap(i - 1, i) }
+                let _ = items.pop()
+                return .List { items: move items }
+            }
+            let child = std.mem.replace(mut items[index - 1], .Null)
+            let result = dashboard_select(move child, path, edit, depth + 1)?
+            if edit is .Read { return move result }
+            items[index - 1] = move result
+            .List { items: move items }
+        }
+        _ => fail lua.Error.host(missing),
+    }
+}

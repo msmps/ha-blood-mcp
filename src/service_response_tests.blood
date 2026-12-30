@@ -1,0 +1,23 @@
+namespace green
+
+test "service response is opt-in, approved, filtered and unavailable with exclusions" {
+    let options = Options { read: ["*"], control: [], allow: .Some(["*", "service:*"]) }
+    let args = std.json.Value.parse(r#"{"service":"weather.get_forecasts","data":{"entity_id":"weather.home","type":"daily"},"return_response":true}"#)?
+    let item = op("services.call", .Service, "/services/", "")
+    let action = Proposal { risk: "critical", operation: "services.call", arguments: args.encode() }
+    let home = Home { native: true, base: "http://local/api", secret: "secret", options,
+        resuming: true, approved: .Some(move action) }
+    let budget = std.sync.Shared.new_mutex<Budget>(Budget { deadline: std.u64.MAX })
+    defer std.sync.Shared.release_mutex(move budget)
+    provide { std.sys.Host, TestSocket, http.Client.Stub(.empty()) } {
+        http.ClientStubCtrl.on_post("/api/services/weather/get_forecasts", 200,
+            r#"{"changed_states":[{"entity_id":"weather.home","state":"rainy","token":"hidden"}],"service_response":{"forecast":"rain","access_token":"hidden"}}"#)
+        home.options.exclude = .Some(["light.secret"])
+        assert (try invoke(home, item, args, budget)).is_err()
+        assert http.ClientStubCtrl.requests().is_empty()
+        home.options.exclude = .None
+        let response = json_of(invoke(home, item, args, budget)?)?
+        assert response.contains("rainy") && response.contains("forecast") && !response.contains("hidden")
+        assert http.ClientStubCtrl.requests().len() == 1
+    }
+}

@@ -1,0 +1,121 @@
+namespace green
+
+fn catalog() -> mcp.Catalog fails { mcp.Error } {
+    let query = mcp.Schema.parse(r#"{"type":"object","properties":{"query":{"type":"string"}},"required":["query"],"additionalProperties":false}"#)?
+    let program = mcp.Schema.parse(r#"{"type":"object","properties":{"code":{"type":"string","maxLength":8192}},"required":["code"],"additionalProperties":false}"#)?
+    mcp.Catalog.new(tools: [
+        mcp.Tool.new("search", "HA Lua search. Empty lists names, * hints, access grants, guide examples.", move query),
+        mcp.Tool.new("execute", "Sandboxed Lua 5.1. Try return ha.entities.list{domain='light'}. states maps IDs to strings (1s snapshot). Return scalar or JSON table. Max 8 HA requests, one protected write. Approval may repeat reads. Writes can partially succeed.", move program),
+    ])?
+}
+
+const SESSION_LIMIT: u64 = 32
+
+struct Client { form: str = "", owner: str, id: str, used: u64, session: mcp.Session }
+struct HeldCall { call: mcp.Tool.Call, action: Proposal }
+struct Dispatch { action: str = "", failed: bool = false, held: Option<HeldCall> = .None, cancelled: Option<mcp.CallId> = .None }
+struct Runtime { dispatch: Dispatch = Dispatch {}, cached_for: str = "", clients: Vec<Client> = [], cache: Cache = Cache {} }
+
+fn exchange(mut session: mcp.Session, req: http.Request, home: Home, mut cache: Cache, mut dispatch: Dispatch) -> http.Response
+    needs { http.Client, Socket, std.sys.Clock, std.sys.Random, std.sys.Fs } {
+    let event = session.feed(req.body_bytes())
+    match move event {
+        .Some(.CallTool(call)) => {
+            dispatch.action = if call.name == "execute" { "execute" } else if call.name == "search" { "search" } else { "request" }
+            let review: Option<Proposal> = .None
+            let result = run(call, home, mut cache, mut review)
+            dispatch.failed = result.status == .Error
+            if move review is .Some(action) {
+                dispatch.held = .Some(HeldCall { call, action })
+                return http.Response.empty(202)
+            }
+            let _ = session.reply_tool(call.id, move result)
+        },
+        .Some(.Cancelled { call, .. }) => { dispatch.cancelled = call },
+        _ => {},
+    }
+    let frames = session.take_outbound()
+    let frame = frames.pop() ?? return http.Response.empty(202)
+    let body = frame.bytes.into_str_lossy()
+    let code = try { std.json.Cursor.new(body).field("error")?.field("code")?.as_i64()? }
+    if code is .Ok(_) { dispatch.failed = true }
+    let status: u16 = if code is .Ok(-32700) || code is .Ok(-32600) || code is .Ok(-32022) { 400 } else { 200 }
+    http.Response.text(status, move body).with_content_type("application/json").with_header("Cache-Control", "no-store")
+}
+
+fn handle_rpc(owner: str, principal: str, req: http.Request, home: Home, tools: mcp.Catalog, mut rt: Runtime, replacement: Option<u64> = .None) -> http.Response
+    needs { http.Client, Socket, std.sys.Clock, std.sys.Random, std.sys.Fs } {
+    rt.dispatch = Dispatch {}
+    let now = std.sys.Clock.now()
+    if rt.cached_for != principal {
+        rt.cache = Cache {}
+        rt.cached_for = principal.clone()
+    }
+    rt.clients.retain({ c => now - c.used < 900_000_000_000 })
+    if req.header("Mcp-Session-Id") is .Some(id) {
+        for i in 0..rt.clients.len() {
+            if rt.clients[i].id == id && rt.clients[i].owner == owner {
+                let client = rt.clients.swap_remove(i) ?? return http.Response.status(404)
+                if req.route_id() == 2 { return http.Response.no_content() }
+                let answer = exchange(mut client.session, req, home, mut rt.cache, mut rt.dispatch)
+                client.used = now
+                rt.clients.push(move client)
+                return answer
+            }
+        }
+        return http.Response.status(404)
+    }
+    if req.route_id() == 2 { return http.Response.status(400) }
+    let session = mcp.Session.new(mcp.Session.Config.new("ha-blood", SERVER_VERSION.clone()), tools.clone()) ?? return http.Response.status(500)
+    let answer = exchange(mut session, req, home, mut rt.cache, mut rt.dispatch)
+    if session.phase() is .Initializing {
+        let id = std.enc.hex_str(std.sys.Random.bytes(24) ?? return http.Response.status(500))
+        // A successful initialization is the only operation that can replace a
+        // session. If expiration freed space, the proposed index is obsolete.
+        if rt.clients.len() >= SESSION_LIMIT {
+            let index = replacement ?? return http.Response.status(503)
+            let _ = rt.clients.swap_remove(index) ?? return http.Response.status(503)
+        }
+        rt.clients.push(Client { owner: owner.clone(), id: id.clone(), used: now, session })
+        return answer.with_header("Mcp-Session-Id", id)
+    }
+    answer
+}
+
+fn duplicate_header(req: http.Request, name: str) -> bool {
+    let span = req.head.headers
+    let first = http.header_in(req.rx.view_of(), span, name) ?? return false
+    let next = first.off + first.len
+    let rest = std.bytes.Span { off: next, len: span.off + span.len - next }
+    (try http.header_in(req.rx.view_of(), rest, name)).is_ok()
+}
+
+layer Green(home: Home, tools: mcp.Catalog): http.App needs { Credentials, http.Client, Socket, std.sys.Clock, std.sys.Random, std.sys.Fs } {
+    let runtime: std.sync.Shared<std.sync.Mutex<Runtime>> = std.sync.Shared.new_mutex<Runtime>(Runtime {})
+
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(.Get, "/health", 0)?
+        b.add(.Post, "/mcp", 1)?
+        b.add(.Delete, "/mcp", 2)?
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        if http.unmatched_response(req) is .Some(answer) { return answer }
+        if req.route_id() == 0 { return http.Response.ok("ok") }
+        if req.header("Origin").is_some() { return http.Response.status(403) }
+        if duplicate_header(req, "Authorization") || duplicate_header(req, "Mcp-Session-Id") { return http.Response.status(400) }
+        let token = req.bearer() ?? return http.Response.status(401)
+        let owner = digest_of(token) ?? return http.Response.status(401)
+        let agent = Credentials.lookup(owner, req.header("X-Blood-Proof") ?? "", req.header("X-Blood-Next") ?? "") ?? return http.Response.status(401)
+        let options = scope_for(agent) ?? return http.Response.status(401)
+        let scoped = Home { fahrenheit: agent.fahrenheit ?? false, agent_name: agent.name.clone(), preset: agent.preset.clone(), confirm_controls: agent.confirm_controls ?? false, base: home.base.clone(), secret: home.secret.clone(), supervisor: home.supervisor, options,
+            ticket: req.header("X-Blood-Ticket") ?? "", resuming: req.header("X-Blood-Resume").is_some() }
+        let policy = std.enc.hex_str(std.crypto.sha256(std.json.encode(scoped.options)))
+        let principal = "$owner/$policy"
+        if req.route_id() == 1 {
+            let media = (req.header("Content-Type") ?? "").split(";").get(0) ?? ""
+            if !std.text.eq_ignore_ascii_case(media.trim(), "application/json") { return http.Response.status(415) }
+        }
+        std.sync.Shared.with_mutex(runtime, { mut rt => handle_rpc(owner, principal, req, scoped, tools, mut rt) })
+    }
+}

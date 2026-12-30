@@ -1,0 +1,174 @@
+namespace green
+
+const STORE: str = "/data/private/agents.json"
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+struct Profile {
+    name: str
+    preset: str
+    exclude: Vec<str>
+    @std.Json(omit_empty: true) confirm_controls: Option<bool> = .None
+    @std.Json(omit_empty: true) approval: Option<str> = .None
+    @std.Json(omit_empty: true) timeout: Option<u64> = .None
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+struct Identity {
+    id: str
+    revision: u64
+    grant: Profile
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+struct Credential {
+    identity: Identity, digest: str
+    @std.Json(omit_empty: true) activity: Vec<Activity> = []
+    @std.Json(omit_empty: true) last_used: Option<i64> = .None
+}
+
+@derive(std.Json)
+struct PublicAgent {
+    id: str, revision: u64, grant: Profile
+    activity: Vec<Activity>, last_used: Option<i64>
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+struct Directory { version: u64, agents: Vec<Credential> }
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+struct Change {
+    action: str
+    id: Option<str> = .None
+    revision: Option<u64> = .None
+    grant: Option<Profile> = .None
+}
+
+fn valid_profile(p: Profile) -> bool {
+    if p.name.is_empty() || p.name.len() > 48 || p.name.trim() != p.name { return false }
+    for i in 0..p.name.len() {
+        let c = std.text.byte(p.name, i)
+        if !std.text.is_ascii_alnum(c) && (i == 0 || (c != 32 && c != 45 && c != 46 && c != 95)) { return false }
+    }
+    if p.preset != "read" && p.preset != "control" && p.preset != "administrator" { return false }
+    if p.approval is .Some(mode) && mode != "auto" && mode != "mcp" && mode != "home" { return false }
+    if p.timeout is .Some(t) && t != 30 && t != 60 && t != 120 && t != 300 { return false }
+    if p.exclude.len() > 128 { return false }
+    let size: u64 = 0
+    for rule in p.exclude {
+        size += rule.len() + 3
+        if size > 15000 || rule.len() > 255 { return false }
+        if (try std.text.strip_suffix(rule, ".*")) is .Ok(domain) {
+            if !entity_id("$domain.x") { return false }
+        } else if !entity_id(rule) { return false }
+    }
+    true
+}
+
+fn valid_directory(book: Directory) -> bool {
+    if book.version != 1 || book.agents.len() > 100 { return false }
+    for i in 0..book.agents.len() {
+        let entry = book.agents[i]
+        if entry.activity.len() > 20 { return false }
+        for event in entry.activity {
+            if !contains_name(["create","edit","rotate","initialize","tools/list","ping","server/discover","request","disconnect","search","execute","review"], event.action) ||
+                !contains_name(["saved","ok","failed","denied","cancelled","expired"], event.outcome) { return false }
+        }
+        let p = entry.identity
+        if digest_of(entry.digest).is_none() || p.id.len() != 32 || digest_of("${p.id}${p.id}").is_none() { return false }
+        if !valid_profile(p.grant) || p.revision == 0 || p.revision > 9007199254740991 { return false }
+        for j in 0..i {
+            let other = book.agents[j]
+            if other.identity.id == p.id || other.digest == entry.digest ||
+                std.text.eq_ignore_ascii_case(other.identity.grant.name, p.grant.name) { return false }
+        }
+    }
+    true
+}
+
+fn load_agents() -> Directory needs { std.sys.Fs } fails { std.sys.IoError } {
+    if !std.sys.Fs.exists(STORE)? { return Directory { version: 1, agents: [] } }
+    let data = std.sys.Fs.read_regular_bounded_nofollow(STORE, 2_000_000)?
+    let raw = std.text.from_utf8_slice(data.view_of()) ?? fail std.sys.io(.Invalid, "Invalid agent file")
+    let book = std.json.decode<Directory>(raw) ?? fail std.sys.io(.Invalid, "Unreadable agent file")
+    if !valid_directory(book) { fail std.sys.io(.Invalid, "Invalid agent permissions") }
+    move book
+}
+
+fn public_agents(book: Directory) -> str {
+    let out = "["
+    for entry in book.agents {
+        if out.len() > 1 { out.push(",") }
+        let id = entry.identity
+        out.push(std.json.encode(PublicAgent { id: id.id.clone(), revision: id.revision, grant: id.grant.clone(),
+            activity: entry.activity.clone(), last_used: entry.last_used }))
+    }
+    out.push("]")
+    move out
+}
+
+fn resolve_agent(book: Directory, digest: str) -> Option<Identity> {
+    for entry in book.agents {
+        if entry.digest == digest { return .Some(entry.identity.clone()) }
+    }
+    .None
+}
+
+fn change_agent(mut book: Directory, change: Change) -> http.Response needs { std.sys.Fs, std.sys.Random, std.sys.Clock } {
+    if book.version != 1 { return http.Response.status(503) }
+    let action = change.action
+    let create = action == "create"
+    if !create && action != "rotate" && action != "edit" && action != "revoke" { return http.Response.status(400) }
+    let id = if create { std.enc.hex_str(std.sys.Random.bytes(16) ?? return http.Response.status(500)) }
+        else { change.id.clone() ?? return http.Response.status(400) }
+    let token = if create || action == "rotate" { std.enc.hex_str(std.sys.Random.bytes(32) ?? return http.Response.status(500)) } else { "" }
+    // Only management writes take a snapshot. MCP reads never touch disk.
+    let next = std.json.decode<Directory>(std.json.encode(book)) ?? return http.Response.status(500)
+    if create {
+        if next.agents.len() >= 100 { return http.Response.status(409) }
+        let grant = change.grant.clone() ?? return http.Response.status(400)
+        next.agents.push(Credential { digest: digest_of(token) ?? return http.Response.status(500),
+            identity: Identity { id: id.clone(), revision: 1, grant } })
+    } else {
+        let found = false
+        for i in 0..next.agents.len() {
+            if next.agents[i].identity.id != id { continue }
+            if change.revision != .Some(next.agents[i].identity.revision) { return http.Response.status(409) }
+            found = true
+            if action == "revoke" { let _ = next.agents.swap_remove(i) ?? return http.Response.status(409) }
+            else {
+                next.agents[i].identity.revision += 1
+                if action == "rotate" { next.agents[i].digest = digest_of(token) ?? return http.Response.status(500) }
+                else {
+                    let grant = change.grant.clone() ?? return http.Response.status(400)
+                    // Read-only edits omit hidden review settings. Keep explicit choices across downgrades.
+                    let prior = book.agents[i].identity.grant
+                    if grant.confirm_controls.is_none() { grant.confirm_controls = prior.confirm_controls }
+                    if grant.approval.is_none() { grant.approval = prior.approval.clone() }
+                    if grant.timeout.is_none() { grant.timeout = prior.timeout }
+                    next.agents[i].identity.grant = move grant
+                }
+            }
+            break
+        }
+        if !found { return http.Response.status(409) }
+    }
+    for i in 0..next.agents.len() {
+        if next.agents[i].identity.id == id { append_activity(mut next.agents[i], action, "saved") }
+    }
+    if !valid_directory(next) { return http.Response.status(400) }
+    let json = std.json.encode(next)
+    if json.len() > 2_000_000 { return http.Response.status(413) }
+    if (try std.sys.Fs.write(STORE, std.bytes.of_str(json))).is_err() {
+        // A directory sync may fail after rename. Fail closed until restart.
+        book.agents = []
+        book.version = 0
+        return http.Response.status(503)
+    }
+    book = move next
+    http.Response.ok("{\"id\":\"$id\",\"token\":\"$token\"}").with_content_type("application/json").with_header("Cache-Control","no-store")
+}

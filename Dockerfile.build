@@ -1,0 +1,32 @@
+FROM --platform=$BUILDPLATFORM ubuntu:24.04 AS build
+RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates clang curl git libc6-dev
+COPY install-blood.sh /tmp/
+RUN sh /tmp/install-blood.sh /opt/blood
+ENV PATH="/opt/blood:${PATH}" BLOOD_CPU=generic
+WORKDIR /build
+COPY package.blood package.lock workspace.blood ./
+RUN blood pkg fetch
+ARG TARGETARCH
+ARG BUILDARCH
+RUN if [ "$BUILDARCH" != "$TARGETARCH" ]; then \
+        case "$TARGETARCH" in \
+            amd64) packages="gcc-x86-64-linux-gnu libc6-dev-amd64-cross" ;; \
+            arm64) packages="gcc-aarch64-linux-gnu libc6-dev-arm64-cross" ;; \
+            *) exit 1 ;; \
+        esac; \
+        apt-get update && apt-get install -y --no-install-recommends $packages; \
+    fi
+COPY src ./src
+# LLVM normalizes the target triple. Ubuntu ships the linker without "unknown".
+RUN set -e; \
+    case "$TARGETARCH" in amd64) arch=x86_64 ;; arm64) arch=aarch64 ;; *) exit 1 ;; esac; \
+    if [ "$BUILDARCH" != "$TARGETARCH" ]; then \
+        ln -s "/usr/bin/$arch-linux-gnu-ld" "/usr/bin/$arch-unknown-linux-gnu-ld"; \
+    fi; \
+    blood --frozen build --release --target "$arch-unknown-linux-gnu" -o /server
+
+FROM build AS tests
+RUN --network=none blood --frozen check && blood lint && blood test
+
+FROM scratch AS binaries
+COPY --from=build /server /server

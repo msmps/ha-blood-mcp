@@ -1,0 +1,258 @@
+namespace green
+
+// Only dense 1-based arrays or string-keyed records can cross the boundary.
+// An empty Lua table denotes an object. Mixed and sparse tables are rejected.
+fn json_of(value: lua.Value, depth: u64 = 0) -> str fails { lua.Error } {
+    if depth > 24 { fail lua.Error.host("Nesting exceeds 24 levels") }
+    match value {
+        .Nil => "null",
+        .Bool(b) => std.json.encode(b),
+        .Num(n) => {
+            if !std.f64.is_finite(n) { fail lua.Error.host("Non-finite number") }
+            if n >= -9007199254740991.0 && n <= 9007199254740991.0 && n.to_i64().to_f64() == n {
+                return std.json.encode(n.to_i64())
+            }
+            std.json.encode(n)
+        }
+        .Str(_) => std.json.encode(value.to_str() ?? fail lua.Error.host("Expected UTF-8")),
+        .Function => fail lua.Error.host("Cannot encode a function"),
+        .Table(entries) => {
+            let array = entries.len() > 0 && entries[0].key is .Num(_)
+            let out = if array { "[" } else { "{" }
+            let slots: Vec<str> = []
+            if array { for _ in entries { slots.push("") } }
+            for i in 0..entries.len() {
+                let item = entries[i]
+                if array {
+                    let index = item.key.as_num() ?? fail lua.Error.host("Mixed table")
+                    if !(index >= 1.0 && index <= entries.len().to_f64()) || index.to_u64().to_f64() != index {
+                        fail lua.Error.host("Expected a dense array")
+                    }
+                    slots[index.to_u64() - 1] = json_of(item.value, depth + 1)?
+                } else {
+                    let key = item.key.to_str() ?? fail lua.Error.host("Object keys must be strings")
+                    if i > 0 { out.push(",") }
+                    out.push(std.json.encode(key))
+                    out.push(":")
+                    out.push(json_of(item.value, depth + 1)?)
+                }
+                if out.len() > 65536 { fail lua.Error.host("JSON exceeds 64 KiB") }
+            }
+            if array {
+                for i in 0..slots.len() {
+                    if i > 0 { out.push(",") }
+                    out.push(slots[i])
+                    if out.len() > 65536 { fail lua.Error.host("JSON exceeds 64 KiB") }
+                }
+            }
+            out.push(if array { "]" } else { "}" })
+            out
+        }
+    }
+}
+
+// Filter state and diagnostic data before Lua can inspect or transform them. Keep
+// editable configuration and recovery documents on the lossless path.
+priv fn credential_field(key: str) -> bool {
+    let name = std.text.replace(std.text.ascii_lower_str(key), "-", "_")
+    if name.ends_with("_token") || name.ends_with("_password") || name.ends_with("_secret") || name.ends_with("_api_key") || name.ends_with("_private_key") { return true }
+    match name {
+        "accesskey" | "secretkey" | "xapikey" | "proxyauthorization" | "setcookie" |
+        "token" | "accesstoken" | "refreshtoken" | "apitoken" | "authtoken" | "sessiontoken" |
+        "password" | "passwd" | "passphrase" | "secret" | "clientsecret" |
+        "authorization" | "proxy_authorization" | "cookie" | "set_cookie" | "api_key" | "apikey" | "x_api_key" |
+        "private_key" | "privatekey" | "webhook_id" | "webhookid" | "auth_sig" | "authsig" | "credentials" | "access_key" | "secret_key" => true,
+        _ => false,
+    }
+}
+
+// Compact JWTs with a typical JSON object header can appear without a
+// field name. Check the shape only. No decoding or per-segment copies.
+priv fn segment_end(text: str, start: u64) -> u64 {
+    let i = start
+    while i < text.len() {
+        let b = std.text.byte(text, i)
+        if !std.text.is_ascii_alnum(b) && b != 95 && b != 45 { break }
+        i = i + 1
+    }
+    i
+}
+
+priv fn compact_token(text: str) -> bool {
+    if text.len() < 20 { return false }
+    let cursor: u64 = 0
+    while cursor < text.len() {
+        let begin = text.find_from("eyJ", cursor) ?? break
+        // Skip the whole header run, even if it contains many eyJ prefixes.
+        cursor = segment_end(text, begin + 3)
+        if cursor == text.len() || std.text.byte(text, cursor) != 46 { continue }
+        let payload = segment_end(text, cursor + 1)
+        if payload == cursor + 1 || payload == text.len() || std.text.byte(text, payload) != 46 { continue }
+        if segment_end(text, payload + 1) > payload + 1 { return true }
+    }
+    false
+}
+
+// HA Blood credentials are 32 bytes rendered as 64 hex characters. A
+// non-hex byte rules out every 64-byte window that includes it. Scan each
+// candidate backwards so typical log lines need only a few byte checks.
+priv fn agent_token(text: str) -> bool {
+    let start: u64 = 0
+    while start + 64 <= text.len() {
+        let end = start + 64
+        while end > start && std.text.is_ascii_hexdigit(std.text.byte(text, end - 1)) {
+            end = end - 1
+        }
+        if end == start { return true }
+        start = end
+    }
+    false
+}
+
+// Sensor numbers and ISO timestamps need no lowercase copy or credential
+// search. Check every byte so a timestamp prefix cannot hide appended text.
+priv fn numeric_reading(value: str) -> bool {
+    if value.is_empty() || !std.text.is_ascii_digit(std.text.byte(value, 0)) { return false }
+    for i in 1..value.len() {
+        let b = std.text.byte(value, i)
+        if std.text.is_ascii_digit(b) { continue }
+        // + - . : T Z
+        if b != 43 && b != 45 && b != 46 && b != 58 && b != 84 && b != 90 { return false }
+    }
+    true
+}
+
+fn credential_link(value: str) -> bool {
+    // Avoid allocating a lowercase copy for ordinary sensor readings.
+    if value.len() < 7 { return false }
+    if agent_token(value) { return true }
+    if numeric_reading(value) { return false }
+    if compact_token(value) { return true }
+    if !value.contains("/") && !value.contains(" ") && !value.contains("=") && !value.contains(":") && !value.contains("\t") { return false }
+    let lower = std.text.ascii_lower_str(value)
+    credential_text(lower)
+}
+
+// Match assignments embedded in log messages, JSON strings and dict reprs.
+// Walk back across ASCII punctuation only. Each key is bounded by the
+// preceding delimiter, so repeated colons cannot rescan the whole line.
+priv fn credential_assignment(lower: str) -> bool {
+    for i in 0..lower.len() {
+        let separator = std.text.byte(lower, i)
+        if separator != 58 && separator != 61 { continue } // : or =
+        let end = i
+        while end > 0 {
+            let b = std.text.byte(lower, end - 1)
+            // Spaces, tabs, quotes and escaped quotes around the key.
+            if b != 32 && b != 9 && b != 34 && b != 39 && b != 92 { break }
+            end = end - 1
+        }
+        if end < 5 || std.text.is_ascii_digit(std.text.byte(lower, end - 1)) { continue }
+        let start = end
+        while start > 0 {
+            let b = std.text.byte(lower, start - 1)
+            if !std.text.is_ascii_alnum(b) && b != 95 && b != 45 { break }
+            start = start - 1
+        }
+        if end - start < 5 { continue }
+        let key = lower[start..end].clone()
+        if key == "signature" || credential_field(key) { return true }
+    }
+    false
+}
+
+priv fn credential_text(lower: str) -> bool {
+    if lower.contains("bearer ") || lower.contains("bearer\t") || lower.contains("/api/webhook/") ||
+        lower.contains("/api/hassio_ingress/") || lower.contains("authorization:") || lower.contains("cookie:") || lower.contains("private key-----") { return true }
+    if lower.contains("@") && lower.contains("://") { return true }
+    if !lower.contains("=") && !lower.contains(":") { return false }
+    if credential_assignment(lower) { return true }
+    // Keep the earlier loose suffix matching for vendor-specific URL keys.
+    if !lower.contains("=") { return false }
+    lower.contains("token=") || lower.contains("authsig=") || lower.contains("auth_sig=") ||
+        lower.contains("api_key=") || lower.contains("apikey=") || lower.contains("signature=") ||
+        lower.contains("password=") || lower.contains("access_key=") || lower.contains("client_secret=") ||
+        lower.contains("api-key=") || lower.contains("passwd=")
+}
+
+// Scan one line at a time. Never pass the original text to the sandbox for
+// filtering. Avoid allocating a vector of lines for a large Core log.
+fn filtered_log(text: str) -> str {
+    let out = ""
+    let start: u64 = 0
+    let closing = ""
+    while start < text.len() {
+        let end = text.find_from("\n", start) ?? text.len()
+        let line = text[start..end].clone()
+        let lower = std.text.ascii_lower_str(line)
+        // A key body can look like ordinary text. Hide the entire block, even
+        // with logging prefixes. An unfinished block hides the rest of the log.
+        let hidden = !closing.is_empty()
+        let cursor: u64 = 0
+        while cursor < lower.len() {
+            if !closing.is_empty() {
+                let finish = lower.find_from(closing, cursor) ?? break
+                cursor = finish + closing.len()
+                closing = ""
+                continue
+            }
+            let marker = "-----begin "
+            let begin = lower.find_from(marker, cursor) ?? break
+            cursor = begin + marker.len()
+            let stop = lower.find_from("-----", cursor) ?? break
+            let label = lower[cursor..stop].clone()
+            if label.ends_with("private key") {
+                closing = "-----end ${label}-----"
+                hidden = true
+                cursor = stop + 5
+            }
+        }
+        let sensitive = hidden || agent_token(line) || compact_token(line) || credential_text(lower) ||
+            lower.contains("password") || lower.contains("api_key") || lower.contains("api-key") ||
+            lower.contains("apikey") || lower.contains("token:") || lower.contains("access_token") ||
+            lower.contains("refresh_token") || lower.contains("client_secret") || lower.contains("private_key")
+        out.push(if sensitive { "[redacted]" } else { line })
+        if end < text.len() { out.push("\n") }
+        start = end + 1
+    }
+    move out
+}
+
+fn service_states(result: std.json.Value, options: Options) -> lua.Value fails { lua.Error } {
+    let entries: Vec<lua.Entry> = []
+    if result is .List { items } {
+        for i in 0..items.len() {
+            let row = items.get(i)
+            let id = field(row, "entity_id") ?? continue
+            if !entity_id(id) || !visible(id, options.read) || excluded(id, options) { continue }
+            entries.push(lua.Entry { key: .Num((entries.len() + 1).to_f64()), value: from_json(row, 1, true)? })
+        }
+    }
+    .Table(move entries)
+}
+
+fn from_json(v: std.json.Value, depth: u64 = 0, filter_credentials: bool = false) -> lua.Value fails { lua.Error } {
+    if depth > 24 { fail lua.Error.host("Response nesting exceeds 24 levels") }
+    match v {
+        .Null => .Nil,
+        .Bool { value } => .Bool(value),
+        .Str { value } => if filter_credentials && credential_link(value) { lua.Value.from_str("[redacted]") } else { lua.Value.from_str(value) },
+        .Number { .. } => .Num(v.as_f64() ?? fail lua.Error.host("Invalid number")),
+        .List { items } => {
+            let entries: Vec<lua.Entry> = []
+            for i in 0..items.len() {
+                entries.push(lua.Entry { key: .Num((i + 1).to_f64()), value: from_json(items.get(i), depth + 1, filter_credentials)? })
+            }
+            .Table(move entries)
+        }
+        .Object { keys, values } => {
+            let entries: Vec<lua.Entry> = []
+            for i in 0..keys.len() {
+                let name = keys.get(i)
+                if filter_credentials && credential_field(name) { continue }
+                entries.push(lua.Entry { key: lua.Value.from_str(name), value: from_json(values.get(i), depth + 1, filter_credentials)? })
+            }
+            .Table(move entries)
+        }
+    }
+}

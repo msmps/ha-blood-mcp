@@ -1,0 +1,86 @@
+namespace green
+
+struct Sent { messages: Vec<str> = [] }
+
+// `legacy` acts as Core before 2026.11, which only knows the HACS integration.
+layer HacsSocket(sent: std.sync.Shared<std.sync.Mutex<Sent>>, legacy: bool, code: str): Socket {
+    fn send(_base: str, _secret: str, message: str) -> Option<SocketReply> {
+        std.sync.Shared.with_mutex(sent, { mut s => s.messages.push(message.clone()) })
+        if legacy && message.contains("\"type\":\"marketplace/") { return .Some(.Rejected("unknown_command")) }
+        if !code.is_empty() { return .Some(.Rejected(code.clone())) }
+        .Some(.Value(.Null))
+    }
+}
+
+priv fn hacs_call(name: str, args: str, legacy: bool, code: str, calls: u64 = 0) -> (Vec<str>, str)
+    needs { std.sys.Host } fails { lua.Error } {
+    let home = Home { native: true, base: "http://local/api", secret: "secret",
+        options: Options { read: [], control: [], allow: .Some([name.clone()]) } }
+    let items = registry(name)
+    let found: Option<Op> = .None
+    for item in items { if item.name == name { found = .Some(item.clone()) } }
+    let item = found ?? fail lua.Error.host("Missing operation")
+    let input = std.json.Value.parse(args) ?? fail lua.Error.host("Bad test input")
+    let action = Proposal { risk: "critical", operation: name.clone(), arguments: input.encode() }
+    if !is_read(item) {
+        home.resuming = true
+        home.approved = .Some(move action)
+    }
+    let budget = std.sync.Shared.new_mutex<Budget>(Budget { deadline: std.u64.MAX, calls })
+    defer std.sync.Shared.release_mutex(move budget)
+    let sent = std.sync.Shared.new_mutex<Sent>(Sent {})
+    defer std.sync.Shared.release_mutex(move sent)
+    let error = ""
+    provide { HacsSocket(sent, legacy, code), http.Client.Stub(.empty()) } {
+        match try invoke(home, item, input, budget) {
+            .Ok(_) => {}
+            .Err(e) => { error = e.message }
+        }
+    }
+    (std.sync.Shared.with_mutex(sent, { s => s.messages.clone() }), error)
+}
+
+test "hacs functions send Marketplace commands and fall back to HACS only when unknown" {
+    let cases: [(str, str, str, str)] = [
+        ("hacs.info", "{}", "marketplace/info", "hacs/info"),
+        ("hacs.list", r#"{"categories":["integration"]}"#, "marketplace/repositories/list", "hacs/repositories/list"),
+        ("hacs.get", r#"{"repository_id":"1"}"#, "marketplace/repository/info", "hacs/repository/info"),
+        ("hacs.add", r#"{"repository":"a/b","category":"integration"}"#, "marketplace/repositories/add", "hacs/repositories/add"),
+        ("hacs.download", r#"{"repository":"1","version":"v1"}"#, "marketplace/repository/install", "hacs/repository/download"),
+        ("hacs.remove", r#"{"repository":"1"}"#, "marketplace/repository/uninstall", "hacs/repository/remove"),
+    ]
+    provide { std.sys.Host } {
+        for (name, args, current, old) in cases {
+            let input = std.json.Value.parse(args) ?? fail lua.Error.host("Bad test input")
+            let (sent, error) = hacs_call(name, args, false, "")?
+            assert error.is_empty()
+            assert sent.len() == 1
+            assert sent[0] == ws_message(current, input)?
+            let (fallback, failed) = hacs_call(name, args, true, "")?
+            assert failed.is_empty()
+            assert fallback.len() == 2
+            assert fallback[1] == ws_message(old, input)?
+        }
+        let (limited, reason) = hacs_call("hacs.info", "{}", true, "", 8)?
+        assert limited.len() == 1 && reason.contains("budget exhausted")
+        // Any other rejection is final. A write is never sent twice for it.
+        let (sent, error) = hacs_call("hacs.download", r#"{"repository":"1"}"#, false, "warning_not_accepted")?
+        assert sent.len() == 1
+        assert error.contains("has not accepted the Marketplace warning")
+    }
+}
+
+test "hacs writes stay protected" {
+    for name in ["hacs.add", "hacs.download", "hacs.remove"] {
+        assert risk(op(name, .Ws, "", ""), .Null, [], false) == .Critical
+    }
+}
+
+test "app installs and updates use the Supervisor store" {
+    let args = std.json.Value.parse(r#"{"id":"core_demo"}"#)?
+    assert app_path("install", args)? == "/store/addons/core_demo/install"
+    assert app_path("update", args)? == "/store/addons/core_demo/update"
+    for route in ["start", "stop", "restart", "uninstall", "options"] {
+        assert app_path(route, args)? == "/addons/core_demo/$route"
+    }
+}

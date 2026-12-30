@@ -1,0 +1,55 @@
+namespace green
+
+test "history period is optional, validated and bounded" {
+    let base = "http://local/api/history/period"
+    let url = history_url(base, "sun.sun", std.json.Value.parse(r#"{"entity_id":"sun.sun"}"#)?)?
+    assert url == "${base}?filter_entity_id=sun.sun&minimal_response&no_attributes"
+    let ranged = history_url(base, "sun.sun", std.json.Value.parse(r#"{"start":"2028-02-28T00:00:00Z","end":"2028-03-06T01:00:00+01:00"}"#)?)?
+    assert ranged == "${base}/2028-02-28T00%3A00%3A00Z?filter_entity_id=sun.sun&minimal_response&no_attributes&end_time=2028-03-06T01%3A00%3A00%2B01%3A00"
+    for bad in [
+        r#"{"end":"2026-01-02T00:00:00Z"}"#,
+        r#"{"start":"2026-01-01T00:00:00"}"#,
+        r#"{"start":"2026-02-29T00:00:00Z"}"#,
+        r#"{"start":"2026-01-01T00:00:00Z&x=1"}"#,
+        r#"{"start":"é026-01-01T00:00:00Z"}"#,
+        r#"{"start":"2026-01-01T00:00:00Z","end":"2026-01-01T00:00:00Z"}"#,
+        r#"{"start":"2026-01-01T00:00:00Z","end":"2026-01-08T00:00:01Z"}"#,
+        r#"{"start_time":"2026-01-01T00:00:00Z"}"#,
+    ] {
+        assert (try history_url(base, "sun.sun", std.json.Value.parse(bad)?)).is_err()
+    }
+}
+
+test "log filters run after redaction and keep tracebacks" {
+    let raw = "2026-01-01 10:00:00.000 INFO (MainThread) [a] ready\n2026-01-01 10:00:01.000 ERROR (MainThread) [b] failed\nTraceback\nValueError: boom\n2026-01-01 10:00:02.000 ERROR (MainThread) [c] password=hunter2\n"
+    let all = log_result(raw, std.json.Value.parse("{}")?)?
+    assert all == filtered_log(raw)
+    let errors = log_result(raw, std.json.Value.parse(r#"{"level":"ERROR"}"#)?)?
+    assert errors == "2026-01-01 10:00:01.000 ERROR (MainThread) [b] failed\nTraceback\nValueError: boom\n[redacted]"
+    let found = log_result(raw, std.json.Value.parse(r#"{"query":"BOOM"}"#)?)?
+    assert found == "2026-01-01 10:00:01.000 ERROR (MainThread) [b] failed\nTraceback\nValueError: boom"
+    assert log_result(raw, std.json.Value.parse(r#"{"query":"hunter2"}"#)?)?.is_empty()
+    assert log_result(raw, std.json.Value.parse(r#"{"limit":1}"#)?)? == "[redacted]"
+    for bad in [r#"{"limit":0}"#, r#"{"limit":1.5}"#, r#"{"limit":1001}"#, r#"{"level":"error"}"#, r#"{"query":""}"#, r#"{"lines":5}"#] {
+        assert (try log_result(raw, std.json.Value.parse(bad)?)).is_err()
+    }
+}
+
+test "history accepts a bounded distinct entity list" {
+    let ids = history_ids(std.json.Value.parse(r#"{"entity_ids":["sun.sun","light.a"]}"#)?)?
+    assert ids.len() == 2 && ids[0] == "sun.sun" && ids[1] == "light.a"
+    assert history_ids(std.json.Value.parse(r#"{"entity_id":"sun.sun"}"#)?)?.len() == 1
+    for bad in [
+        r#"{}"#,
+        r#"{"entity_ids":[]}"#,
+        r#"{"entity_ids":{}}"#,
+        r#"{"entity_ids":"sun.sun"}"#,
+        r#"{"entity_ids":[1]}"#,
+        r#"{"entity_ids":["sun.sun","sun.sun"]}"#,
+        r#"{"entity_ids":["sun.sun,light.a"]}"#,
+        r#"{"entity_ids":["sun.sun"],"entity_id":"sun.sun"}"#,
+        r#"{"entity_ids":["a.a","a.b","a.c","a.d","a.e","a.f","a.g","a.h","a.i","a.j","a.k","a.l","a.m","a.n","a.o","a.p","a.q"]}"#,
+    ] {
+        assert (try history_ids(std.json.Value.parse(bad)?)).is_err()
+    }
+}

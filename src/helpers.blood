@@ -1,0 +1,143 @@
+namespace green
+
+// Storage helpers managed through Core's collection commands. YAML helpers are
+// not part of these collections. Domains, commands and fields are fixed here.
+fn helper_ops() -> Vec<Op> {
+    let ops: Vec<Op> = []
+    for (domain, fields) in [
+        ("input_boolean", "name, optional initial, icon"),
+        ("input_number", "name, min, max, optional initial, step, mode=slider|box, unit_of_measurement, device_class, icon"),
+        ("input_select", "name, options={'a','b'}, optional initial, icon"),
+        ("input_text", "name, optional min, max, pattern, mode=text|password (required on update), initial (not for password), unit_of_measurement, icon"),
+        ("input_datetime", "name, has_date and/or has_time, optional initial, icon"),
+        ("counter", "name, optional initial, step>=0, minimum, maximum, restore, icon"),
+        ("timer", "name, optional duration='H:MM:SS' or seconds, restore, icon"),
+    ] {
+        ops.push(op("$domain.list", .Ws, "$domain/list", "Stored helper settings"))
+        ops.push(op("$domain.create", .Ws, "$domain/create", "Create helper: $fields"))
+        ops.push(op("$domain.update", .Ws, "$domain/update", "Replace helper: ${domain}_id, $fields. Omitted fields reset"))
+        ops.push(op("$domain.delete", .Ws, "$domain/delete", "Delete helper: ${domain}_id"))
+    }
+    ops
+}
+
+fn is_helper(item: Op) -> bool {
+    item.method == .Ws && (item.route.starts_with("input_") || item.route.starts_with("counter/") ||
+        item.route.starts_with("timer/"))
+}
+
+priv fn helper_field(domain: str, key: str, value: std.json.Value) -> bool {
+    let text = value.as_str()
+    // Filtered reads must never be written back over the stored value.
+    if text == .Some("[redacted]") { return false }
+    if key == "name" { return text.is_some() && text != .Some("") }
+    if key == "icon" { return text.is_some() }
+    match domain {
+        "input_boolean" => key == "initial" && value.as_bool().is_some(),
+        "input_number" => match key {
+            "min" | "max" | "initial" | "step" => value.as_f64().is_some(),
+            "mode" => text == .Some("slider") || text == .Some("box"),
+            "unit_of_measurement" | "device_class" => text.is_some(),
+            _ => false,
+        },
+        "input_select" => match key {
+            "initial" => text.is_some(),
+            "options" => {
+                if value is .List { items } {
+                    for i in 0..items.len() {
+                        let option = items.get(i).as_str()
+                        if option.is_none() || option == .Some("[redacted]") { return false }
+                    }
+                    return items.len() > 0
+                }
+                false
+            }
+            _ => false,
+        },
+        "input_text" => match key {
+            "min" | "max" => value.as_i64().is_some(),
+            "mode" => text == .Some("text") || text == .Some("password"),
+            "initial" | "pattern" | "unit_of_measurement" => text.is_some(),
+            _ => false,
+        },
+        "input_datetime" => match key {
+            "has_date" | "has_time" => value.as_bool().is_some(),
+            "initial" => text.is_some(),
+            _ => false,
+        },
+        "counter" => match key {
+            "step" => if value.as_i64() is .Some(n) { n >= 0 } else { false },
+            "initial" | "minimum" | "maximum" => value.as_i64().is_some(),
+            "restore" => value.as_bool().is_some(),
+            _ => false,
+        },
+        "timer" => match key {
+            "duration" => if value.as_f64() is .Some(seconds) { seconds >= 0.0 } else { text.is_some() && text != .Some("") },
+            "restore" => value.as_bool().is_some(),
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
+// Validate shape before review. Core still checks ranges and cross-field rules.
+fn check_helper(item: Op, args: std.json.Value) fails { lua.Error } {
+    let domain = item.route.split("/").get(0) ?? fail lua.Error.host("Invalid helper")
+    let id_key = "${domain}_id"
+    let update = item.name.ends_with(".update")
+    let delete = item.name.ends_with(".delete")
+    if update || delete {
+        if !key_part(field(args, id_key)?) { fail lua.Error.host("Invalid $id_key") }
+    }
+    if args is .Object { keys, values } {
+        for i in 0..keys.len() {
+            let key = keys.get(i)
+            if (update || delete) && key == id_key { continue }
+            if delete || item.name.ends_with(".list") || !helper_field(domain, key, values.get(i)) {
+                fail lua.Error.host("Unsupported or invalid helper field. Search ${item.name}")
+            }
+        }
+    }
+    if delete || item.name.ends_with(".list") { return }
+    let _ = field(args, "name")?
+    if domain == "input_number" && (args.get_view("min").is_none() || args.get_view("max").is_none()) {
+        fail lua.Error.host("Expected min and max")
+    }
+    if domain == "input_select" && args.get_view("options").is_none() { fail lua.Error.host("Expected options") }
+    if domain == "input_datetime" {
+        let date = if args.get_view("has_date") is .Some(flag) { flag.as_bool() == .Some(true) } else { false }
+        let time = if args.get_view("has_time") is .Some(flag) { flag.as_bool() == .Some(true) } else { false }
+        if !date && !time { fail lua.Error.host("Expected has_date or has_time") }
+    }
+    if domain == "input_text" {
+        // Core defaults an omitted mode to text, which would unmask a password.
+        if update && args.get_view("mode").is_none() { fail lua.Error.host("Expected mode") }
+        let password = if args.get_view("mode") is .Some(mode) { mode.as_str() == .Some("password") } else { false }
+        if password && args.get_view("initial").is_some() {
+            fail lua.Error.host("Password helpers cannot set initial through HA Blood")
+        }
+    }
+}
+
+// Password helpers store their initial value in the settings Core returns.
+priv fn helper_row(row: std.json.Value) -> lua.Value fails { lua.Error } {
+    let result = from_json(row, 1, true)?
+    let password = if row.get_view("mode") is .Some(mode) { mode.as_str() == .Some("password") } else { false }
+    if !password { return result }
+    if move result is .Table(entries) {
+        entries.retain({ entry => entry.key.to_str() != .Some("initial") })
+        return .Table(move entries)
+    }
+    fail lua.Error.host("Invalid helper response")
+}
+
+fn helper_result(value: std.json.Value) -> lua.Value fails { lua.Error } {
+    if value is .List { items } {
+        let rows: Vec<lua.Entry> = []
+        for i in 0..items.len() {
+            rows.push(lua.Entry { key: .Num((i + 1).to_f64()), value: helper_row(items.get(i))? })
+        }
+        return .Table(move rows)
+    }
+    helper_row(value)?
+}

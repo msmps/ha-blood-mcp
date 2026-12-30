@@ -1,0 +1,78 @@
+namespace green
+
+layer HelperSocket: Socket {
+    fn send(_base: str, _secret: str, message: str) -> Option<SocketReply> {
+        if message != r#"{"id":1,"type":"input_text/list"}"# { return .None }
+        .Some(.Value(std.json.Value.parse(r#"[{"id":"pin","name":"PIN","mode":"password","initial":"1234"},{"id":"note","name":"Note","mode":"text","initial":"hello"}]"#) ?? return .None))
+    }
+}
+
+priv fn helper_check(name: str, args: str) -> bool fails { std.json.Bad } {
+    for item in helper_ops() {
+        if item.name == name { return (try check_helper(item, std.json.Value.parse(args)?)) is .Ok(_) }
+    }
+    false
+}
+
+test "helpers are a fixed set with review on every write and no restricted grant" {
+    assert helper_ops().len() == 28
+    let restricted = Options { read: ["*"], control: [], allow: .Some(["entities.details", "history.get", "service:routine"]) }
+    let admin = Options { read: ["*"], control: [], allow: .Some(["*"]) }
+    for item in helper_ops() {
+        assert is_helper(item)
+        assert is_read(item) == item.name.ends_with(".list")
+        assert permitted(item, admin)
+        assert !permitted(item, restricted)
+    }
+}
+
+test "helper arguments use per-domain field allowlists" {
+    assert helper_check("input_boolean.create", r#"{"name":"Guest","initial":true}"#)?
+    assert helper_check("input_number.create", r#"{"name":"N","min":0,"max":10,"step":0.5,"mode":"box"}"#)?
+    assert helper_check("input_select.update", r#"{"input_select_id":"mode","name":"Mode","options":["a","b"]}"#)?
+    assert helper_check("input_datetime.create", r#"{"name":"Wake","has_time":true}"#)?
+    assert helper_check("input_text.create", r#"{"name":"PIN","mode":"password"}"#)?
+    assert helper_check("input_boolean.delete", r#"{"input_boolean_id":"guest"}"#)?
+    assert !helper_check("input_boolean.create", r#"{"name":""}"#)?
+    assert !helper_check("input_boolean.create", r#"{"name":"G","type":"auth/sign_path"}"#)?
+    assert !helper_check("input_boolean.delete", r#"{"input_boolean_id":"../x"}"#)?
+    assert !helper_check("input_boolean.delete", r#"{"input_boolean_id":"x","name":"X"}"#)?
+    assert !helper_check("input_boolean.list", r#"{"name":"X"}"#)?
+    assert !helper_check("input_number.create", r#"{"name":"N","min":0}"#)?
+    assert !helper_check("input_select.create", r#"{"name":"S","options":{}}"#)?
+    assert !helper_check("input_select.create", r#"{"name":"S","options":["[redacted]"]}"#)?
+    assert !helper_check("input_datetime.create", r#"{"name":"D"}"#)?
+    assert !helper_check("input_text.update", r#"{"input_text_id":"pin","name":"PIN"}"#)?
+    assert !helper_check("input_text.create", r#"{"name":"PIN","mode":"password","initial":"1"}"#)?
+}
+
+test "counter and timer arguments use per-domain field allowlists" {
+    assert helper_check("counter.create", r#"{"name":"C","initial":0,"step":2,"minimum":-5,"maximum":5,"restore":false}"#)?
+    assert helper_check("counter.update", r#"{"counter_id":"c","name":"C"}"#)?
+    assert helper_check("counter.delete", r#"{"counter_id":"c"}"#)?
+    assert helper_check("timer.create", r#"{"name":"T","duration":"0:05:00","restore":true}"#)?
+    assert helper_check("timer.update", r#"{"timer_id":"t","name":"T","duration":90}"#)?
+    assert helper_check("timer.delete", r#"{"timer_id":"t"}"#)?
+    assert helper_check("counter.create", r#"{"name":"C","initial":-1}"#)?
+    assert !helper_check("counter.create", r#"{"name":"C","step":1.5}"#)?
+    assert !helper_check("counter.create", r#"{"name":"C","restore":"yes"}"#)?
+    assert !helper_check("counter.create", r#"{"initial":1}"#)?
+    assert !helper_check("counter.delete", r#"{"timer_id":"c"}"#)?
+    assert !helper_check("timer.create", r#"{"name":"T","duration":-1}"#)?
+    assert !helper_check("timer.create", r#"{"name":"T","duration":""}"#)?
+    assert !helper_check("timer.create", r#"{"name":"T","duration":"[redacted]"}"#)?
+    assert !helper_check("timer.create", r#"{"name":"T","step":1}"#)?
+    assert !helper_check("timer.list", r#"{"name":"T"}"#)?
+}
+
+test "helper listing withholds password initial values" {
+    let options = Options { read: ["*"], control: [], allow: .Some(["input_text.list"]) }
+    let home = Home { base: "http://local/api", secret: "secret", options }
+    let vm = prepare([], std.crypto.SipKey.from_bytes([0; 16]), home.options)?
+    let budget = std.sync.Shared.new_mutex<Budget>(Budget { deadline: std.u64.MAX })
+    defer std.sync.Shared.release_mutex(move budget)
+    provide { std.sys.Host, HelperSocket, http.Client.Stub(.empty()), Sdk(home, budget) } {
+        assert vm.eval_with_host("return ha.input_text.list()[1].initial == nil")? == .Bool(true)
+        assert vm.eval_with_host("return ha.input_text.list()[2].initial")?.to_str() == .Some("hello")
+    }
+}

@@ -1,0 +1,117 @@
+namespace green
+
+test "standalone credentials reject malformed or ambiguous policy" {
+    let grant = Profile { name: "Office", preset: "read", exclude: ["sensor.*", "light.desk"] }
+    let id = std.text.repeat("1", 32)
+    let digest = std.text.repeat("a", 64)
+    let book = Directory { version: 1, agents: [
+        Credential { identity: Identity { id: id.clone(), revision: 1, grant }, digest: digest.clone() }
+    ] }
+    assert valid_directory(book)
+    assert resolve_agent(book, digest).is_some()
+    assert resolve_agent(book, "unknown").is_none()
+    assert !public_agents(book).contains(digest)
+    assert public_agents(book).contains("sensor.*")
+    book.version = 2
+    assert !valid_directory(book)
+    book.version = 1
+    book.agents[0].identity.revision = 0
+    assert !valid_directory(book)
+    book.agents[0].identity.revision = 1
+    book.agents.push(Credential { identity: Identity { id: std.text.repeat("2",32), revision: 1,
+        grant: Profile { name: "office", preset: "control", exclude: [] } }, digest: std.text.repeat("b",64) })
+    assert !valid_directory(book)
+    for bad in ["*", "switch.", "a.b.c", "light.**", ".*", "Light.*", "sensor..x", "../config"] {
+        assert !valid_profile(Profile { name: "Test", preset: "read", exclude: [bad.clone()] })
+    }
+    assert !valid_profile(Profile { name: "Test", preset: "unknown", exclude: [] })
+}
+
+test "private MCP peers include translated traffic but only Supervisor reaches Ingress" {
+    assert trusted(0xac1e2002u32, true)
+    assert !trusted(0xac1e2002u32, false)
+    for ip in [0x0a000001u32, 0x0affffffu32, 0xac100000u32, 0xac1fffffu32, 0xac1e2001u32, 0xc0a80101u32, 0x64400000u32, 0x647fffffu32, 0x7f000001u32] {
+        assert trusted(ip, false)
+        assert !trusted(ip, true)
+    }
+    for ip in [0u32, 0x08080808u32, 0x643fffffu32, 0x64800000u32, 0xac0fffffu32, 0xac200000u32, 0xa9fe0101u32, 0xe0000001u32] {
+        assert !trusted(ip, false)
+        assert !trusted(ip, true)
+    }
+}
+
+test "critical actions require Home approval and unsupported clients cannot force elicitation" {
+    assert route_review("critical", "mcp", "2025-11-25") == .Some("")
+    assert route_review("elevated", "home", "2025-11-25") == .Some("")
+    assert route_review("elevated", "auto", "") == .Some("")
+    assert route_review("elevated", "mcp", "").is_none()
+    assert route_review("elevated", "auto", "2025-11-25") == .Some("2025-11-25")
+    assert accepts(std.json.Value.parse(r#"{"jsonrpc":"2.0","result":{"action":"accept","content":{"approve":true}}}"#)?)
+    for bad in [
+        r#"{"jsonrpc":"2.0","result":{"action":"accept","content":{"approve":"true"}}}"#,
+        r#"{"jsonrpc":"2.0","result":{"action":"cancel","content":{"approve":true}}}"#,
+        r#"{"jsonrpc":"2.0","error":{},"result":{"action":"accept","content":{"approve":true}}}"#,
+        r#"{"jsonrpc":"2.0","result":{"action":"accept"}}"#,
+    ] { assert !accepts(std.json.Value.parse(bad)?) }
+}
+
+test "activity is bounded, metadata only and optional in existing grants" {
+    let entry = std.json.decode<Credential>(r#"{"digest":"abc","identity":{"id":"office","revision":1,"grant":{"name":"Office","preset":"read","exclude":[]}}}"#) ?? fail std.NotFound {}
+    assert entry.activity.is_empty()
+    assert entry.last_used.is_none()
+    provide { std.sys.Clock.Fixed } {
+        append_activity(mut entry, "create", "saved")
+        assert entry.last_used.is_none()
+        for _ in 0..20 { append_activity(mut entry, "search", "ok") }
+        append_activity(mut entry, "execute", "failed")
+        assert entry.last_used.is_some()
+        assert entry.activity.len() == 20
+        assert entry.activity[0].action == "search"
+        assert entry.activity[19].outcome == "failed"
+        let store = AgentStore { data: Directory { version: 1, agents: [entry] } }
+        record(mut store, "revoked", "execute", "ok")
+        assert store.save_after == 0
+        record(mut store, "abc", "search", "ok")
+        assert store.save_after == 15_000_000_000
+        let agent_id = store.data.agents[0].identity.id.clone()
+        store.data.agents[0].digest = "rotated"
+        record(mut store, agent_id, "review", "cancelled", true)
+        assert store.data.agents[0].activity[19].outcome == "cancelled"
+    }
+}
+
+test "panel distinguishes disabled ports from unavailable or invalid metadata" {
+    assert published_port(std.json.Value.parse(r#"{"result":"ok","data":{"network":{"9587/tcp":null}}}"#)?) == .Some(0)
+    assert published_port(std.json.Value.parse(r#"{"result":"ok","data":{"network":{"9587/tcp":12345}}}"#)?) == .Some(12345)
+    assert published_port(std.json.Value.parse(r#"{"result":"ok","data":{"network":{"9587/tcp":65536}}}"#)?) == .None
+    assert published_port(std.json.Value.parse(r#"{"result":"error","data":{"network":{"9587/tcp":9587}}}"#)?) == .None
+    assert published_port(std.json.Value.parse(r#"{"result":"ok","data":{"network":{}}}"#)?) == .None
+}
+
+test "panel receives only a validated private address of the primary interface" {
+    for (cidr, ip) in [("192.168.1.20/24", "192.168.1.20"), ("10.0.0.2/8", "10.0.0.2"), ("172.16.0.1/12", "172.16.0.1"), ("172.31.255.254/16", "172.31.255.254")] {
+        assert private_lan(cidr) == .Some(ip.clone())
+    }
+    for bad in ["8.8.8.8/24", "100.64.0.1/10", "169.254.1.1/16", "127.0.0.1/8", "172.32.0.1/16", "192.168.1.20", "192.168.001.20/24", "192.168.1/24", "fe80::1/64", "<script>/24"] {
+        assert private_lan(bad).is_none()
+    }
+    let found = std.json.Value.parse(r#"{"result":"ok","data":{"interfaces":[
+        {"primary":false,"enabled":true,"connected":true,"ipv4":{"address":["10.9.9.9/24"]}},
+        {"primary":true,"enabled":true,"connected":true,"ipv4":{"address":["203.0.113.5/24","192.168.1.20/24"]}}
+    ]}}"#)?
+    assert primary_lan(found) == .Some("192.168.1.20")
+    for bad in [
+        r#"{"result":"error","data":{"interfaces":[{"primary":true,"enabled":true,"connected":true,"ipv4":{"address":["192.168.1.20/24"]}}]}}"#,
+        r#"{"result":"ok","data":{"interfaces":[{"primary":false,"enabled":true,"connected":true,"ipv4":{"address":["192.168.1.20/24"]}}]}}"#,
+        r#"{"result":"ok","data":{"interfaces":[{"primary":true,"enabled":true,"connected":false,"ipv4":{"address":["192.168.1.20/24"]}}]}}"#,
+        r#"{"result":"ok","data":{"interfaces":[{"primary":true,"enabled":true,"connected":true,"ipv4":null}]}}"#,
+        r#"{"result":"ok","data":{}}"#,
+    ] { assert primary_lan(std.json.Value.parse(bad)?).is_none() }
+}
+
+test "only stable Supervisor releases enforcing administrator ingress can serve the panel" {
+    for v in ["2026.10.2","2026.12.4","2027.01.0","2027.1.0"] { assert enforces_panel_admin(v) }
+    for v in ["","2025.12.9","2026.9.9","2026.10.1","2026.10.2.dev","2026.99.0","unknown"] {
+        assert !enforces_panel_admin(v)
+    }
+}

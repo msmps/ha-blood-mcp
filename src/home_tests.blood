@@ -1,0 +1,898 @@
+namespace green
+
+priv fn prepare(rows: Vec<State>, key: std.crypto.SipKey, options: Options) -> lua.Vm fails { lua.Error } {
+    fresh_vm(rows, key, compile_sdk(options)?)?
+}
+
+priv const TEST_TOKEN: str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+priv const OTHER_TOKEN: str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+
+layer TestCredentials: Credentials {
+    fn lookup(digest: str, _proof: str, _next: str) -> Option<Agent> {
+        if digest_of(TEST_TOKEN) == .Some(digest.clone()) { return .Some(Agent { name: "desk", preset: "control", exclude: .Some(["person.*", "light.other"]) }) }
+        if digest_of(OTHER_TOKEN) == .Some(digest.clone()) { return .Some(Agent { name: "limited", preset: "read", exclude: .Some(["light.*"]) }) }
+        .None
+    }
+}
+
+test "exact and domain grants do not cross domain boundaries" {
+    let rules: Vec<str> = ["light.*", "sun.sun"]
+    assert visible("light.desk", rules)
+    assert visible("sun.sun", rules)
+    assert !visible("sun.other", rules)
+    assert !visible("lightning.desk", rules)
+    assert !visible("sensor.secret", [])
+}
+
+test "control requires an exact safe device" {
+    assert writable("light.desk", ["light.desk"])
+    assert writable("light.desk", ["light.*"])
+    assert !writable("light.*", ["light.*"])
+    assert !writable("lock.front", ["lock.front"])
+    assert !writable("switch.desk", [])
+}
+
+test "Lua can aggregate, cannot read host services and runs within a budget" {
+    let key = std.crypto.SipKey.from_bytes([0; 16])
+    let rows: Vec<State> = [State { entity_id: "light.desk", state: "on" }]
+    assert evaluate("return states['light.desk']", rows, key)? == "on"
+    assert evaluate("return os == nil and io == nil and require == nil", rows, key)? == "true"
+    assert (try evaluate("while true do end", rows, key)) is .Err(lua.Error { kind: .Limit, .. })
+    assert (try evaluate("return string.rep('x',16385)", rows, key)).is_err()
+    assert evaluate("local n=0 for k,v in pairs(states) do if v=='on' then n=n+1 end end return n", rows, key)? == "1.0"
+}
+
+test "authenticated MCP session filters states, gates writes and invalidates the snapshot" {
+    let options = Options { read: ["light.*"], control: ["light.desk"] }
+    let home = Home { base: "http://local/api", secret: "upstream", options }
+    let tools = catalog()?
+    provide { std.sys.Host, http.DnsLookup, CoreSocket, TestCredentials, http.Client.Stub(.empty()), Green(home, tools) } {
+        http.ClientStubCtrl.on_get("/api/states", 200, r#"[{"entity_id":"light.desk","state":"on","attributes":{"secret":"private"}},{"entity_id":"person.home","state":"away"}]"#)
+        http.ClientStubCtrl.on_post("/api/services/light/turn_off", 200, "[]")
+        assert http.call_req(http.TestReq.post("/mcp")).status == 401
+        assert http.call_req(http.TestReq.post("/mcp").bearer("wrong")).status == 401
+        assert http.call_req(http.TestReq.post("/mcp").bearer(TEST_TOKEN).header("Origin", "https://example.org")).status == 403
+        let init = http.call_req(http.TestReq.post("/mcp").bearer(TEST_TOKEN).body_json(
+            r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"test","version":"1"}}}"#))
+        let borrowed = init.header("Mcp-Session-Id") ?? ""
+        let sid = "$borrowed"
+        assert !sid.is_empty()
+        let access = rpc(sid, r#"{"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"name":"search","arguments":{"query":"access"}}}"#)?
+        assert access.contains("desk") && access.contains("has_exclusions") && !access.contains("light.other") && !access.contains(TEST_TOKEN)
+        let read = r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"execute","arguments":{"code":"return states['person.home'] == nil and states['light.desk'] == 'on'"}}}"#
+        assert rpc(sid, read)?.contains("true")
+        assert rpc(sid, read)?.contains("true")
+        assert rpc(sid, r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"execute","arguments":{"code":"return ha.power.set{entity_id='light.other',power='off'}"}}}"#)?.contains("Denied")
+        assert http.ClientStubCtrl.requests().len() == 1
+        assert rpc(sid, r#"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"execute","arguments":{"code":"return ha.power.set{entity_id='light.desk',power='off'}"}}}"#)?.contains("true")
+        assert rpc(sid, read)?.contains("true")
+        assert http.ClientStubCtrl.requests().len() == 3
+        assert http.call_req(http.TestReq.post("/mcp").bearer(OTHER_TOKEN).header("Mcp-Session-Id", sid).body_json(read)).status == 404
+        assert http.call_req(http.TestReq.delete("/mcp").bearer(OTHER_TOKEN).header("Mcp-Session-Id", sid)).status == 404
+        let init2 = http.call_req(http.TestReq.post("/mcp").bearer(OTHER_TOKEN).body_json(
+            r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"test","version":"1"}}}"#))
+        let borrowed2 = init2.header("Mcp-Session-Id") ?? ""
+        let second = "$borrowed2"
+        let filtered = http.call_req(http.TestReq.post("/mcp").bearer(OTHER_TOKEN).header("Mcp-Session-Id", second).body_json(
+            r#"{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"execute","arguments":{"code":"return states['light.desk'] == nil and ha.power == nil"}}}"#))
+        assert filtered.body_text()?.contains("true")
+        assert rpc(sid, read)?.contains("true")
+        assert http.call_req(http.TestReq.delete("/mcp").bearer(TEST_TOKEN).header("Mcp-Session-Id", sid)).status == 204
+        assert http.call_req(http.TestReq.post("/mcp").bearer(TEST_TOKEN).header("Mcp-Session-Id", sid).body_json(read)).status == 404
+    }
+}
+
+priv fn rpc(sid: str, body: str) -> str needs { http.App } fails { std.Malformed } {
+    http.call_req(http.TestReq.post("/mcp").bearer(TEST_TOKEN).header("Mcp-Session-Id", sid).body_json(body)).body_text()?
+}
+
+priv fn evaluate(code: str, rows: Vec<State>, key: std.crypto.SipKey) -> str fails { lua.Error } {
+    let vm = prepare(rows, key, Options { read: [], control: [] })?
+    output(vm.eval(code)?)?
+}
+
+test "every registered method compiles and discovery follows exact grants" {
+    let grants: Vec<str> = []
+    for item in registry() {
+        for name in grants { assert name != item.name }
+        grants.push(item.name.clone())
+    }
+    grants.push("service:light.turn_on")
+    let options = Options { read: [], control: ["light.test"], allow: .Some(move grants) }
+    let vm = prepare([], std.crypto.SipKey.from_bytes([0; 16]), options)?
+    for item in registry() {
+        assert vm.eval("return type(ha.${item.name}) == 'function'")? == .Bool(true)
+    }
+    let limited = Options { read: [], control: [], allow: .Some(["areas.list"]) }
+    let names = discover("", limited)
+    assert names.contains("ha.areas.list")
+    assert !names.contains("ha.areas.delete")
+    assert !names.contains("ha.power")
+    assert !names.contains("ha.services")
+    assert !key_part("../config")
+    assert !key_part("sensor.a%2Fsecret")
+    assert !key_part("sensor.a?x")
+    assert (try ws_message("config/area_registry/list", std.json.Value.parse(r#"{"type":"other"}"#)?)).is_err()
+}
+
+test "read candidates preserve every route and require exact names" {
+    for item in registry() {
+        let found = false
+        for candidate in registry(item.name) {
+            if candidate.name != item.name { continue }
+            assert !found && candidate.method == item.method && candidate.route == item.route && candidate.help == item.help
+            found = true
+        }
+        assert found
+    }
+    for name in ["entities.details", "history.get"] {
+        assert registry(name).len() == 1
+        assert registry("$name{entity_id='sun.sun'}").len() == 1
+        assert !independent_read("return ha.${name}_other{entity_id='sun.sun'}")
+    }
+}
+
+test "Lua records and arrays round trip without JSON injection" {
+    let key = std.crypto.SipKey.from_bytes([0; 16])
+    let rows: Vec<State> = [State { entity_id: "light.b", state: "off" }, State { entity_id: "light.a", state: "on" }]
+    let out = evaluate("return ha.entities.list{domain='light',state='on'}", rows, key)?
+    let parsed = std.json.Value.parse(out)?
+    assert parsed.len() == 1
+    assert parsed.at(0)?.get("id")?.as_str() == .Some("light.a")
+    assert evaluate("return ha.entities.overview().light", rows, key)? == "2.0"
+    assert (try evaluate("return {[1]=1,[3]=2}", rows, key)).is_err()
+    let sample = r#"{"a":[true,3,"quote\""]}"#
+    assert json_of(from_json(std.json.Value.parse(sample)?)?)? == sample
+}
+
+test "entity list searches friendly names within the read policy" {
+    let options = Options { read: ["light.*"], control: [], exclude: .Some(["light.hidden"]) }
+    let home = Home { base: "http://local/api", secret: "secret", options }
+    provide { std.sys.Host, http.Client.Stub(.empty()) } {
+        http.ClientStubCtrl.on_get("/api/states", 200, r#"[{"entity_id":"light.a1","state":"on","attributes":{"friendly_name":"Kitchen Ceiling"}},{"entity_id":"light.desk","state":"off"},{"entity_id":"light.odd","state":"on","attributes":{"friendly_name":7}},{"entity_id":"light.link","state":"on","attributes":{"friendly_name":"http://cam/?token=private"}},{"entity_id":"light.hidden","state":"on","attributes":{"friendly_name":"Kitchen Hidden"}},{"entity_id":"person.home","state":"home","attributes":{"friendly_name":"Kitchen Person"}}]"#)
+        let cache = Cache {}
+        assert refresh(home, mut cache)
+        let key = std.crypto.SipKey.from_bytes([0; 16])
+        let found = evaluate("local r={} for i,e in ipairs(ha.entities.list{query='KITCHEN'}) do r[i]=e.id end return table.concat(r,',')", cache.rows, key)?
+        assert found == "light.a1"
+        assert evaluate("return ha.entities.list{query='desk'}[1].id", cache.rows, key)? == "light.desk"
+        assert evaluate("return #ha.entities.list{query='token'}", cache.rows, key)? == "0.0"
+        assert evaluate("return #ha.entities.list{query='kitchen',state='off'}", cache.rows, key)? == "0.0"
+        assert evaluate("return _names == nil", cache.rows, key)? == "true"
+        assert http.ClientStubCtrl.requests().len() == 1
+    }
+}
+
+layer TestSocket: Socket {
+    fn send(_base: str, _secret: str, message: str) -> Option<SocketReply> {
+        if message.contains("config/device_registry/list") { return .Some(.Value(std.json.Value.parse(r#"[{"id":"d","area_id":"k"}]"#) ?? return .None)) }
+        if message.contains("config/entity_registry/list") { return .Some(.Value(std.json.Value.parse(r#"[{"entity_id":"light.a","device_id":"d","area_id":null,"labels":["night"]},{"entity_id":"light.b","device_id":"d","area_id":"other","labels":[]},{"entity_id":"light.hidden","area_id":"k","labels":["night"]}]"#) ?? return .None)) }
+        if message.contains("config/label_registry/list") { return .Some(.Value(std.json.Value.parse(r#"[{"name":"Night Mode","label_id":"night"}]"#) ?? return .None)) }
+        if message != r#"{"id":1,"type":"config/area_registry/list"}"# { return .None }
+        .Some(.Value(std.json.Value.parse(r#"[{"name":"Kitchen","area_id":"k","floor_id":null}]"#) ?? return .None))
+    }
+}
+
+test "direct host calls enforce policy, REST and WebSocket dispatch and call budget" {
+    let options = Options { read: ["sun.sun"], control: [],
+        allow: .Some(["areas.list", "entities.details", "service:light.turn_on"]) }
+    let home = Home { base: "http://local/api", secret: "secret", options }
+    let vm = prepare([], std.crypto.SipKey.from_bytes([0; 16]), home.options)?
+    let budget = std.sync.Shared.new_mutex<Budget>(Budget { deadline: std.u64.MAX })
+    defer std.sync.Shared.release_mutex(move budget)
+    provide { std.sys.Host, TestSocket, http.Client.Stub(.empty()), Sdk(home, budget) } {
+        http.ClientStubCtrl.on_get("/api/states/sun.sun", 200, r#"{"attributes":{"elevation":2}}"#)
+        http.ClientStubCtrl.on_post("/api/services/light/turn_on", 200, "[]")
+        assert vm.eval_with_host("return ha.areas.list()[1].name")?.to_str() == .Some("Kitchen")
+        assert vm.eval_with_host("return ha.entities.details{entity_id='sun.sun'}.attributes.elevation")? == .Num(2.0)
+        assert (try vm.eval_with_host("return _request('apps.stop',{id='x'})")).is_err()
+        assert (try vm.eval_with_host("return ha.entities.details{entity_id='person.home'}")).is_err()
+        assert (try vm.eval_with_host("return ha.services.call{service='lock.unlock',data={}}")).is_err()
+        assert (try vm.eval_with_host("return ha.services.call{service='light.turn_on',data={entity_id='light.a'}}")).is_err()
+        assert http.ClientStubCtrl.requests().len() == 1
+        assert (try vm.eval_with_host("for i=1,9 do ha.areas.list() end")) is .Err(lua.Error { kind: .Limit, .. })
+    }
+}
+
+test "snapshots use one proxy request per domain and keep read policy and type limits" {
+    let options = Options { read: ["camera.*", "image.*"], control: [],
+        allow: .Some(["camera.snapshot"]), exclude: .Some(["image.hidden"]) }
+    let home = Home { base: "http://local/api", secret: "secret", options }
+    let vm = prepare([], std.crypto.SipKey.from_bytes([0; 16]), home.options)?
+    let budget = std.sync.Shared.new_mutex<Budget>(Budget { deadline: std.u64.MAX })
+    defer std.sync.Shared.release_mutex(move budget)
+    provide { std.sys.Host, TestSocket, http.Client.Stub(.empty()), Sdk(home, budget) } {
+        for (path, mime, body) in [
+            ("/api/camera_proxy/camera.porch", "image/jpeg", "frame"),
+            ("/api/image_proxy/image.map", "image/png", "frame"),
+            ("/api/image_proxy/image.vector", "image/svg+xml", "<svg/>"),
+            ("/api/image_proxy/image.large", "image/jpeg", "x".repeat(1_500_001)),
+        ] {
+            let headers = http.ClientHeaders.new()
+            headers.append("Content-Type", mime)?
+            http.ClientStubCtrl.add_route(http.StubRoute.ok(.Get, .Exact { path: path.clone() }, 200, move headers, std.bytes.of_str(body)))
+        }
+        assert vm.eval_with_host("return ha.camera.snapshot{entity_id='camera.porch'}")? == .Bool(true)
+        assert vm.eval_with_host("return ha.camera.snapshot{entity_id='image.map'}")? == .Bool(true)
+        assert (try vm.eval_with_host("return ha.camera.snapshot{entity_id='image.hidden'}")).is_err()
+        assert (try vm.eval_with_host("return ha.camera.snapshot{entity_id='image.a/../b'}")).is_err()
+        assert http.ClientStubCtrl.requests().len() == 2
+        assert (try vm.eval_with_host("return ha.camera.snapshot{entity_id='image.vector'}")).is_err()
+        assert (try vm.eval_with_host("return ha.camera.snapshot{entity_id='image.large'}")).is_err()
+        assert http.ClientStubCtrl.requests().len() == 4
+    }
+}
+
+test "app commands cannot replace the Supervisor path or method" {
+    let args = std.json.Value.parse(r#"{"id":"core_demo","endpoint":"/other","method":"delete"}"#)?
+    assert app_path("info", args)? == "/addons/core_demo/info"
+    assert (try app_path("stop", std.json.Value.parse(r#"{"id":"../core"}"#)?)).is_err()
+    assert (try app_path("stop", std.json.Value.parse(r#"{"id":"self"}"#)?)).is_err()
+}
+
+test "empty internal grants keep SDK read-only" {
+    let opts = Options { read: [], control: [] }
+    let public = discover("", opts)
+    assert public.contains("entities.overview")
+    assert !public.contains("power.set")
+    assert !public.contains("services.call")
+    assert !public.contains("apps.")
+    let vm = prepare([], std.crypto.SipKey.from_bytes([0; 16]), opts)?
+    assert vm.eval("return ha.services==nil and ha.apps==nil and ha.power==nil and ha.entities.details==nil")? == .Bool(true)
+    assert (try vm.eval("return _request('system.restart',{})")).is_err()
+}
+
+test "Supervisor REST requests require the app identity and an explicit grant" {
+    let opts = Options { read: [], control: [], allow: .Some(["apps.list"]) }
+    let home = Home { base: "http://supervisor/core/api", secret: "secret", options: opts }
+    let budget = std.sync.Shared.new_mutex<Budget>(Budget { deadline: std.u64.MAX })
+    defer std.sync.Shared.release_mutex(move budget)
+    provide { std.sys.Host, TestSocket, http.Client.Stub(.empty()) } {
+        http.ClientStubCtrl.on_get("/addons", 200, r#"{"data":{"addons":[]}}"#)
+        let args = std.json.Value.parse("{}")?
+        let list = op("apps.list", .App, "list", "")
+        assert (try invoke(home, list, args, budget)).is_err()
+        assert http.ClientStubCtrl.requests().is_empty()
+        home.supervisor = true
+        let result = invoke(home, list, args, budget)?
+        assert result.get_view("data").is_some()
+        assert http.ClientStubCtrl.requests().len() == 1
+    }
+}
+
+test "invalid panel credentials are denied" {
+    assert scope_for(Agent { name: "bad", preset: "unknown", exclude: .Some([]) }).is_none()
+    assert scope_for(Agent { name: "old", preset: "administrator" }).is_none()
+    assert digest_of("../agents").is_none()
+    assert digest_of(TEST_TOKEN) == .Some("ffe054fe7ae0cb6dc65c3af9b61d5209f439851db43d0ba5997337df154668eb")
+}
+
+test "protected dispatch consumes one decision and defaults to deny" {
+    let opts = Options { read: [], control: [], allow: .Some(["system.restart"]) }
+    let home = Home { base: "http://supervisor/core/api", secret: "test", options: opts, supervisor: true, ticket: TEST_TOKEN, resuming: true }
+    let action = op("system.restart", .Post, "/services/homeassistant/restart", "")
+    let args = std.json.Value.parse("{}")?
+    assert risk(action, args, [], false) == .Critical
+    assert risk(op("other", .Ws, "new/write", ""), args, [], false) == .Critical
+    assert risk(op("power.set", .Control, "", ""), args, [], false) == .Routine
+    let budget = std.sync.Shared.new_mutex<Budget>(Budget { deadline: std.u64.MAX })
+    defer std.sync.Shared.release_mutex(move budget)
+    provide { std.sys.Host, http.Client.Stub(.empty()), TestSocket } {
+        http.ClientStubCtrl.on_post("/core/api/ha_blood/authorize", 200, "approved")
+        http.ClientStubCtrl.on_post("/core/api/services/homeassistant/restart", 200, "[]")
+        let _ = invoke(home, action, args, budget)?
+        assert (try invoke(home, action, args, budget)).is_err()
+        assert http.ClientStubCtrl.requests().len() == 2
+    }
+    let denied = std.sync.Shared.new_mutex<Budget>(Budget { deadline: std.u64.MAX })
+    defer std.sync.Shared.release_mutex(move denied)
+    provide { std.sys.Host, http.Client.Stub(.empty()), TestSocket } {
+        http.ClientStubCtrl.on_post("/core/api/ha_blood/authorize", 403, "denied")
+        assert (try invoke(home, action, args, denied)).is_err()
+        assert http.ClientStubCtrl.requests().len() == 1
+    }
+}
+
+test "only bounded single-device services can skip review" {
+    let devices: Vec<str> = ["light.desk", "media_player.den"]
+    let call = op("services.call", .Service, "", "")
+    let light = std.json.Value.parse(r#"{"service":"light.turn_on","data":{"entity_id":"light.desk","brightness":128}}"#)?
+    assert risk(call, light, devices, false) == .Routine
+    assert risk(call, light, devices, true) == .Elevated
+    assert risk(call, light, [], false) == .Critical
+    for raw in [
+        r#"{"entity_id":"light.desk","brightness":256}"#,
+        r#"{"entity_id":"light.desk","brightness_pct":-1}"#,
+        r#"{"entity_id":"light.desk","brightness":1,"area_id":"all"}"#,
+        r#"{"entity_id":"light.desk","brightness":"50"}"#,
+        r#"{"entity_id":["light.desk"]}"#,
+        r#"{"entity_id":"all"}"#,
+        r#"{"entity_id":"media_player.den"}"#,
+    ] { assert !simple_control("light.turn_on", std.json.Value.parse(raw)?, devices) }
+    let volume = std.json.Value.parse(r#"{"entity_id":"media_player.den","volume_level":0.3}"#)?
+    assert simple_control("media_player.volume_set", volume, devices)
+    assert !simple_control("media_player.volume_set", volume, [])
+    assert !writable("media_player.den", devices)
+    assert risk(call, std.json.Value.parse(r#"{"service":"lock.unlock","data":{"entity_id":"lock.door"}}"#)?, devices, false) == .Critical
+    assert risk(call, std.json.Value.parse(r#"{"service":"hassio.addon_stdin","data":{}}"#)?, devices, false) == .Forbidden
+}
+
+test "protected targets and dashboard edits" {
+    let args = std.json.Value.parse(r#"{"id":"local_ha_blood"}"#)?
+    assert risk(op("apps.configure", .App, "options", ""), args, [], false) == .Forbidden
+    assert risk(op("apps.info", .App, "info", ""), args, [], false) == .Forbidden
+    for name in ["scene.save", "dashboards.save", "dashboards.patch", "dashboards.create", "dashboards.update"] {
+        assert risk(op(name, .Ws, "", ""), args, [], false) == .Critical
+    }
+    assert risk(op("dashboards.clear", .Ws, "", ""), args, [], false) == .Critical
+    assert risk(op("power.set", .Control, "", ""), args, [], true) == .Elevated
+    assert risk(op("areas.list", .Ws, "", ""), args, [], true) == .Routine
+}
+
+test "natural discovery gives bounded read hints without revealing entity access" {
+    let reader = scope_for(Agent { name: "Read", preset: "read", exclude: .Some(["sensor.private"]) }) ?? fail std.NotFound {}
+    let hint = discover("read the state of sun.sun", reader)
+    assert hint.contains("ha.entities.get") && !hint.contains("history")
+    for query in ["What is the current state of sensor.private?", "get state for sensor.kitchen", "read sun.sun"] {
+        assert discover(query, reader) == hint
+    }
+    let code = discover("run custom sandboxed code", reader)
+    assert code.contains("execute") && code.contains("Lua") && code.contains("return ")
+    assert discover("Execute Lua code", reader) == code
+    assert discover("How do I run Lua?", reader) == code
+    for query in ["delete the state of sun.sun", "run python code", "run script.demo", "read state of light.a light.b", "turn on light.private", "state history for sensor.private", "unknown query"] {
+        assert discover(query, reader) == "No matching permitted functions."
+    }
+}
+
+test "panel presets expose entities with optional exclusions" {
+    let agent = Agent { name: "New", preset: "read", exclude: .Some([]) }
+    let reader = scope_for(agent) ?? fail std.NotFound {}
+    assert visible("person.example", reader.read) && reader.control.is_empty()
+    assert !discover("", reader).contains("services.call")
+    assert !discover("", reader).contains("system.stats")
+    agent.preset = "administrator"
+    let admin = scope_for(agent) ?? fail std.NotFound {}
+    assert discover("", reader) == discover("*", reader)
+    assert discover("", reader).contains("entity_id")
+    assert !discover("*", reader).contains("services.call")
+    assert discover("", admin).contains("automation.save")
+    assert discover(" ", admin).contains("ha.automation.save{}\n")
+    assert discover(" * ", admin).contains("ha.automation.save{} id, data")
+    for domain in ["automation", "script", "scene", "dashboards", "energy"] {
+        assert discover("ha.${domain}.save", admin).contains("if_revision='missing'")
+    }
+    assert !discover("*", admin).contains("apps.stop")
+    assert discover("cpu", admin).contains("system.stats")
+    assert discover("memory", admin).contains("apps.stats")
+    assert !discover("", admin).contains("apps.stop")
+    assert discover("  RAM   cpu ", admin).contains("ha.system.stats{}")
+    assert discover("turn on light", admin).contains("ha.power.set{}")
+    assert !discover("turn on light", admin).contains("ha.services.call")
+    assert discover("return_response", admin).contains("ha.services.call")
+    assert discover("turn on media_player", admin).contains("ha.services.call")
+    assert discover("turn on light brightness", admin).contains("ha.services.call")
+    assert discover("lights", reader).contains("ha.entities.list{}")
+    assert discover("sensors", reader).contains("ha.entities.list{}")
+    assert discover("turn off lights", admin).contains("ha.power.set{}")
+    assert discover("switch.turn_on", admin).contains("ha.power.set{}")
+    assert discover("fan.turn_off", admin).contains("ha.power.set{}")
+    assert discover("automations", admin).contains("ha.automation.get{}")
+    assert discover("add-ons", admin).contains("ha.apps.stats{}")
+    assert !discover("light.turn_on", reader).contains("ha.")
+    assert !discover("addons", reader).contains("ha.")
+    assert discover("entity state", reader).contains("ha.entities.get{}")
+    assert !discover("turn on light", reader).contains("ha.power")
+    assert !discover("ram cpu", reader).contains("ha.")
+    assert !discover("categories", admin).contains("ha.zones")
+    assert discover("categories create", admin).contains("scope, name")
+    assert discover("areas.list", admin) == "ha.areas.list{}\n"
+    agent.exclude = .Some(["sensor.*", "light.private"])
+    let limited = scope_for(agent) ?? fail std.NotFound {}
+    assert excluded("light.private", limited) && excluded("sensor.test", limited)
+    assert !excluded("light.public", limited)
+    assert !discover("", limited).contains("automation.save")
+    assert !discover("", limited).contains("apps.stats")
+    assert !discover("", limited).contains("system.stats")
+    assert !writable("light.PRIVATE", limited.control)
+    assert !writable("light.*", limited.control)
+    assert simple_control("climate.set_temperature", std.json.Value.parse(r#"{"entity_id":"climate.hall","temperature":21}"#)?, limited.control)
+    assert !simple_control("climate.set_temperature", std.json.Value.parse(r#"{"entity_id":"climate.hall","temperature":21,"area_id":"all"}"#)?, limited.control)
+    assert simple_control("climate.set_temperature", std.json.Value.parse(r#"{"entity_id":"climate.hall","temperature":70}"#)?, limited.control, true)
+    assert !simple_control("climate.set_temperature", std.json.Value.parse(r#"{"entity_id":"climate.hall","temperature":21}"#)?, limited.control, true)
+    assert risk(op("automation.save", .Edit, "", ""), std.json.Value.parse("{}")?, limited.control, false) == .Critical
+    assert risk(op("script.save", .Edit, "", ""), std.json.Value.parse("{}")?, limited.control, false) == .Critical
+    assert !simple_control("climate.set_temperature", std.json.Value.parse(r#"{"entity_id":"climate.hall","temperature":99}"#)?, limited.control)
+
+}
+
+test "standalone protected dispatch binds the exact action once and cannot use proxy tickets" {
+    let home = Home { native: true, base: "http://supervisor/core/api", secret: "test",
+        options: Options { read: [], control: [], allow: .Some(["system.restart"]) }, supervisor: true, ticket: TEST_TOKEN }
+    let item = op("system.restart", .Post, "/services/homeassistant/restart", "")
+    let args = std.json.Value.parse("{}")?
+    let capture = std.sync.Shared.new_mutex<Budget>(Budget { deadline: std.u64.MAX })
+    defer std.sync.Shared.release_mutex(move capture)
+    provide { std.sys.Host, http.Client.Stub(.empty()), TestSocket } {
+        http.ClientStubCtrl.on_post("/core/api/ha_blood/authorize", 200, "approved")
+        http.ClientStubCtrl.on_post("/core/api/services/homeassistant/restart", 200, "[]")
+        assert (try invoke(home, item, args, capture)).is_err()
+        let proposal = std.sync.Shared.with_mutex(capture, { b => b.proposal.clone() }) ?? fail std.NotFound {}
+        assert proposal.operation == "system.restart" && proposal.risk == "critical" && proposal.arguments == "{}"
+        home.resuming = true
+        home.approved = .Some(move proposal)
+        let changed = std.sync.Shared.new_mutex<Budget>(Budget { deadline: std.u64.MAX })
+        defer std.sync.Shared.release_mutex(move changed)
+        let changed_args = std.json.Value.parse(r#"{"extra":true}"#)?
+        assert (try invoke(home, item, changed_args, changed)).is_err()
+        assert http.ClientStubCtrl.requests().is_empty()
+        let match_once = std.sync.Shared.new_mutex<Budget>(Budget { deadline: std.u64.MAX })
+        defer std.sync.Shared.release_mutex(move match_once)
+        let _ = invoke(home, item, args, match_once)?
+        assert (try invoke(home, item, args, match_once)).is_err()
+        assert http.ClientStubCtrl.requests().len() == 1
+    }
+}
+
+test "only isolated remote reads with literal or locally bound IDs can omit states" {
+    for code in ["return ha.automation.get{id='demo',versioned=true}", "return ha.system.stats()", "return ha.areas.list{}", " return ha.apps.stats{id='demo_1'} ",
+        r#"return ha.entities.details{entity_id="sun.sun"}"#,
+        "local id='sun.sun' return ha.entities.details{entity_id=id}",
+        "local _target2 = 'sun.sun';\nreturn ha.entities.details{ entity_id = _target2 }",
+        "return ha.entities.details{entity_id='sun.sun'}.attributes.friendly_name",
+        "return ha.entities.details({entity_id='sun.sun'}).state",
+        "local id='sun.sun' return ha.entities.details({entity_id=id})",
+        "return ha.system.stats().core.cpu_percent",
+        "return ha.entities.details{ entity_id = 'sun.sun' }"] {
+        assert independent_read(code)
+    }
+    for code in ["return ha.automation.get{id='demo',versioned=states.x}", "return ha.entities.get{entity_id='sun.sun'}", "return ha.entities.list()", "return ha.entities.overview{}",
+        "return ha.entities.details({entity_id=states.x}).state",
+        "return ha.entities.details{entity_id='sun.sun'}.state or states.x",
+        "return ha.entities.details{entity_id='sun.sun'}.state-states.x",
+        "return ha.entities.details{entity_id='sun.sun'}.state..states.x",
+        "return ha.entities.details({entity_id='sun.sun'})[states.x]",
+        "return ha.system.stats().core,states.x",
+        "return ha.system.stats().core or ha.system.stats().core",
+        "return ha.entities.get({entity_id='sun.sun'}).state",
+        "local id=states.x return ha.apps.stats{id=id}",
+        "local id='a'..states.x..'b' return ha.apps.stats{id=id}",
+        "local id='a'; states.x='b'; return ha.apps.stats{id=id}",
+        "local ha='a' return ha.apps.stats{id=ha}",
+        "local id='a' return ha.apps.stats{id=other}",
+        "local id='a' return ha.apps.stats{id=id or states.x}",
+        "local id='a' return ha.entities.get{entity_id=id}",
+        "local id='a' return ha.apps.stats{id=id},states",
+        "return ha.apps.stats{id=states.x}", "return ha.system.stats(),ha.entities.list()",
+        "return ha.apps.stats{id='a'..states.x..'b'}", "return ha.apps.stats{id='a'} or _G.states",
+        "return ha.apps.stats{id='a',other='b'}", "return ha.system.restart()", "return ha.unknown.list()",
+        "return ha.events.list() and ha['entities'].list()", "return ha.areas.list{} or ha.entities.overview{}"] {
+        assert !independent_read(code)
+    }
+}
+
+test "conditional writes require read access and reserve a request before dispatch" {
+    let home = Home { native: true, base: "http://local/api", secret: "secret", resuming: true,
+        options: Options { read: [], control: [], allow: .Some(["automation.delete"]) } }
+    let args = std.json.Value.parse("{\"id\":\"demo\",\"if_revision\":\"$TEST_TOKEN\"}")?
+    let item = op("automation.delete", .Delete, "/config/automation/config/", "")
+    home.approved = .Some(Proposal { risk: "critical", operation: "automation.delete", arguments: args.encode() })
+    let budget = std.sync.Shared.new_mutex<Budget>(Budget { deadline: std.u64.MAX })
+    defer std.sync.Shared.release_mutex(move budget)
+    provide { std.sys.Host, TestSocket, http.Client.Stub(.empty()) } {
+        assert (try invoke(home, item, args, budget)).is_err()
+        assert !std.sync.Shared.with_mutex(budget, { b => b.review })
+        home.options.allow = .Some(["automation.delete", "automation.get"])
+        std.sync.Shared.with_mutex(budget, { mut b => b.calls = 8 })
+        assert (try invoke(home, item, args, budget)).is_err()
+        assert std.sync.Shared.with_mutex(budget, { b => b.consumed && !b.dirty })
+        assert http.ClientStubCtrl.requests().is_empty()
+    }
+}
+
+test "versioned WebSocket reads omit snapshots only for literal targets" {
+    assert independent_read("return ha.energy.get{versioned=true}")
+    assert independent_read("return ha.dashboards.get{versioned=true}")
+    assert independent_read("return ha.dashboards.get{url_path='my-home',versioned=true}")
+    assert !independent_read("return ha.dashboards.get{url_path=states.x,versioned=true}")
+    assert !independent_read("return ha.energy.get{versioned=states.x}")
+    let home = Home { native: true, base: "http://local/api", secret: "test",
+        options: Options { read: [], control: [], allow: .Some(["dashboards.clear"]) } }
+    let args = std.json.Value.parse("{\"url_path\":\"my-home\",\"if_revision\":\"$TEST_TOKEN\"}")?
+    let item = op("dashboards.clear", .Ws, "lovelace/config/delete", "")
+    let budget = std.sync.Shared.new_mutex<Budget>(Budget { deadline: std.u64.MAX })
+    defer std.sync.Shared.release_mutex(move budget)
+    provide { std.sys.Host, TestSocket, http.Client.Stub(.empty()) } {
+        assert (try invoke(home, item, args, budget)).is_err()
+        assert !std.sync.Shared.with_mutex(budget, { b => b.review })
+    }
+}
+
+test "dashboard edits preserve exact unrelated JSON and reject bad paths" {
+    let data = r#"{"views":[{"sections":[{"cards":[{"title":"Old","empty":[],"other":null,"n":9007199254740993}]}]}]}"#
+    let args = std.json.Value.parse(r#"{"path":["views",1,"sections",1,"cards",1,"title"]}"#)?
+    let path = dashboard_path(args)?
+    assert dashboard_select(std.json.Value.parse(data)?, path, .Read)?.as_str() == .Some("Old")
+    let updated = dashboard_select(std.json.Value.parse(data)?, path, .Replace(std.json.Value.parse("\"New\"")?))?
+    assert updated.encode() == std.text.replace(data, "Old", "New")
+    for bad in [r#"{"path":["views",0]}"#, r#"{"path":["views",-1]}"#, r#"{"path":["views",1.5]}"#, r#"{"path":["views","1"]}"#, r#"{"path":["other",1]}"#, "{}"] {
+        assert (try dashboard_path(std.json.Value.parse(bad)?)).is_err()
+    }
+    let missing = std.json.Value.parse(r#"["views",2]"#)?
+    assert (try dashboard_select(std.json.Value.parse(data)?, missing, .Replace(.Null))).is_err()
+}
+
+test "dashboard card insertion and removal preserve order at every valid position" {
+    let card = std.json.Value.parse(r#"{"type":"tile","entity":"light.desk"}"#)?
+    let cards = ""
+    for size in 0..8 {
+        let original = "{\"views\":[{\"sections\":[{\"cards\":[$cards]}]}]}"
+        for index in 1..(size + 2) {
+            let path = std.json.Value.parse("[\"views\",1,\"sections\",1,\"cards\",$index]")?
+            let inserted = dashboard_select(std.json.Value.parse(original)?, path, .Insert(card.clone()))?
+            assert dashboard_select(inserted.clone(), path, .Read)? == card
+            assert dashboard_select(move inserted, path, .Remove)?.encode() == original
+            if index > size {
+                assert (try dashboard_select(std.json.Value.parse(original)?, path, .Remove)).is_err()
+            }
+        }
+        let invalid = std.json.Value.parse("[\"views\",1,\"sections\",1,\"cards\",${size + 2}]")?
+        assert (try dashboard_select(std.json.Value.parse(original)?, invalid, .Insert(card.clone()))).is_err()
+        if size > 0 { cards.push(",") }
+        cards.push("{\"type\":\"markdown\",\"content\":\"$size\"}")
+    }
+}
+
+test "dashboard list edits require exact operation and a card position" {
+    let path = std.json.Value.parse(r#"["views",1,"cards",1]"#)?
+    for data in [r#"{"op":"insert"}"#, r#"{"op":"insert","value":{"type":" "}}"#,
+        r#"{"op":"remove","value":false}"#, r#"{"op":"del"}"#, r#"{"op":3}"#] {
+        assert (try dashboard_edit(std.json.Value.parse(data)?, path)).is_err()
+    }
+    let args = std.json.Value.parse(r#"{"op":"remove"}"#)?
+    assert dashboard_edit(args, path)? is .Remove
+    for bad in [r#"["views",1]"#, r#"["views",1,"badges",1]"#, r#"["views",1,"cards","item"]"#] {
+        assert (try dashboard_edit(args, std.json.Value.parse(bad)?)).is_err()
+    }
+}
+
+test "only standalone unrestricted administrators discover dashboard recovery" {
+    let agent = Agent { name: "Owner", preset: "administrator", exclude: .Some([]) }
+    let proxy = scope_for(agent) ?? fail std.NotFound {}
+    let native = scope_for(agent, true) ?? fail std.NotFound {}
+    assert !discover("", proxy).contains("dashboards.restore")
+    assert discover("", native).contains("dashboards.restore")
+    assert discover("", native).contains("dashboards.backups")
+    assert independent_read("return ha.dashboards.backups{url_path='demo-home'}")
+    agent.exclude = .Some(["sensor.*"])
+    let restricted = scope_for(agent, true) ?? fail std.NotFound {}
+    for kind in ["automation","script","scene"] {
+        assert independent_read("return ha.$kind.backups{id='demo'}")
+        assert !independent_read("return ha.$kind.restore{id='demo'}")
+        for suffix in ["backups","restore"] {
+            let name = "$kind.$suffix"
+            assert discover("", native).contains(name)
+            assert !discover("", proxy).contains(name)
+            assert !discover("", restricted).contains(name)
+        }
+        assert risk(op("$kind.restore", .Restore, "", ""), std.json.Value.parse("{}")?, [], false) == .Critical
+    }
+    for name in ["energy.backups", "energy.restore"] {
+        assert discover("", native).contains(name)
+        assert !discover("", proxy).contains(name)
+        assert !discover("", restricted).contains(name)
+    }
+    assert independent_read("return ha.energy.backups{}")
+    assert !independent_read("return ha.energy.restore{}")
+    assert !discover("", restricted).contains("dashboards.backups")
+    assert !discover("", restricted).contains("dashboards.restore")
+    assert risk(op("dashboards.restore", .Ws, "lovelace/config/save", ""), std.json.Value.parse("{}")?, [], false) == .Critical
+}
+
+test "dashboard recovery retains five distinct copies, verifies integrity and isolates targets" {
+    provide { std.sys.Host } {
+        provide { std.sys.MemFs } {
+            std.sys.Fs.create_dir_mode("/data", 448)?
+            std.sys.Fs.create_dir_mode("/data/private", 448)?
+            let first = std.enc.hex_str(std.crypto.sha256("target\n{\"number\":0}"))
+            for n in 0..5 {
+                let _ = recovery_prepare("target", "{\"number\":$n}", "")?
+            }
+            let _ = recovery_prepare("target", "{\"number\":4}", "")?
+            let meta = json_of(recovery_list("target")?)?
+            assert !meta.contains("number") && meta.contains(first)
+            assert (try recovery_prepare("other", "", first)).is_err()
+            assert recovery_prepare("target", "{\"number\":5}", first)? == "{\"number\":0}"
+            assert (try recovery_prepare("target", "", first)).is_err()
+            assert (try recovery_prepare("target", std.text.repeat("x", 500001), "")).is_err()
+            let file = "/data/private/dashboards.json"
+            let raw = std.text.from_utf8_slice(std.sys.Fs.read_regular_bounded_nofollow(file, 50000)?.view_of()) ?? fail std.NotFound {}
+            let damaged = std.text.replace(raw, "number", "altered")
+            std.sys.Fs.write(file, std.bytes.of_str(damaged))?
+            assert (try recovery_prepare("target", "{}", "")).is_err()
+            assert std.sys.Fs.read_text(file)? == damaged
+        }
+    }
+}
+
+test "configuration history preserves bytes, binds IDs and survives damaged dashboard storage" {
+    provide { std.sys.Host } {
+        provide { std.sys.MemFs } {
+            std.sys.Fs.create_dir_mode("/data", 448)?
+            std.sys.Fs.create_dir_mode("/data/private", 448)?
+            std.sys.Fs.write("/data/private/dashboards.json", std.bytes.of_str("damaged"))?
+            let target = "/config/scene/config/demo"
+            let raw = r#"{"id":"demo", "items":[], "key":9007199254740993}"#
+            let backup = std.enc.hex_str(std.crypto.sha256("$target\n$raw"))
+            let _ = recovery_prepare(target, raw, "")?
+            assert recovery_prepare(target, "", backup)? == raw
+            assert (try recovery_prepare("/config/script/config/demo", "", backup)).is_err()
+            assert (try recovery_prepare("/config/scene/config/other", "", backup)).is_err()
+            std.sys.Fs.write("/data/private/config.json", std.bytes.of_str("damaged"))?
+            assert (try recovery_prepare(target, "{}", "")).is_err()
+            assert std.sys.Fs.read_text("/data/private/config.json")? == "damaged"
+        }
+    }
+}
+
+test "state redaction handles nested keys and URL credentials without rewriting configuration" {
+    let raw = r#"{"attributes":{"friendly_name":"Demo","access_token":"private","nested":[{"Authorization":"private","Api-Key":"private","token_count":3,"refreshToken":"private","Client_Secret":"private","webhook_id":"private"}],"links":["/api/camera_proxy/camera.demo?token=private","/local/test.png?v=2","rtsp://user:private@camera","/api/media?authSig=private"]}}"#
+    let value = std.json.Value.parse(raw)?
+    let state = json_of(from_json(value, 0, true)?)?
+    assert !state.contains("private")
+    assert state.contains("Demo") && state.contains("token_count") && state.contains("/local/test.png?v=2")
+    assert state.contains("[redacted]")
+    assert json_of(from_json(value)?)?.contains("private")
+}
+
+test "credential-bearing states and diagnostic lines are hidden without losing safe neighbours" {
+    for value in ["bEaReR private", "/api/webhook/private", "https://ha.example/API/webhook/private", "https://host/?client_secret=private"] {
+        assert credential_link(value)
+    }
+    for value in ["on", "normal 🏡", "12.7", "https://host/?page=2", "A/B", "token_count"] {
+        assert !credential_link(value)
+    }
+    let log = "21°C\r\nAuthorization: Basic private\n\nno issue\nsecret?authSig=private\nApi-Key: private"
+    assert filtered_log(log) == "21°C\r\n[redacted]\n\nno issue\n[redacted]\n[redacted]"
+    assert filtered_log("OK\n") == "OK\n"
+    assert filtered_log("").is_empty()
+}
+
+test "service responses filter excluded, malformed and out of scope changes before Lua" {
+    let opts = Options { read: ["light.*"], control: [], exclude: .Some(["light.other"]) }
+    let result = std.json.Value.parse(r#"[{"entity_id":"sensor.hidden"},{"entity_id":"light.other"},{},{"entity_id":"light.a","attributes":{"password":"private","brightness":4}},{"entity_id":"light.b"}]"#)?
+    let rows = std.json.Value.parse(json_of(service_states(result, opts)?)?)?
+    assert rows.len() == 2
+    assert rows.at(0)?.get("entity_id")?.as_str() == .Some("light.a")
+    assert rows.at(1)?.get("entity_id")?.as_str() == .Some("light.b")
+    assert !rows.encode().contains("private") && rows.encode().contains("brightness")
+}
+
+test "private key blocks stay hidden until the matching footer" {
+    let pem = "prefix -----BEGIN RSA PRIVATE KEY-----\r\nprivate\n-----END PRIVATE KEY-----\nprivate\nlog: -----END RSA PRIVATE KEY-----"
+    assert credential_link(pem)
+    assert filtered_log("safe\n${pem}\nok") == "safe\n[redacted]\n[redacted]\n[redacted]\n[redacted]\n[redacted]\nok"
+    assert filtered_log("-----BEGIN OPENSSH PRIVATE KEY-----\nprivate") == "[redacted]\n[redacted]"
+    assert filtered_log("-----BEGIN PRIVATE KEY-----x-----END PRIVATE KEY-----\nOK") == "[redacted]\nOK"
+    assert filtered_log("-----BEGIN CERTIFICATE-----\npublic") == "-----BEGIN CERTIFICATE-----\npublic"
+    for value in ["log: Bearer private", "Bearer\tprivate", "Cookie: private", "api-key=private", "Authorization: Basic private", "password=private"] {
+        assert credential_link(value)
+    }
+}
+
+test "job snapshots require an unrestricted standalone administrator" {
+    let agent = Agent { name: "Owner", preset: "administrator", exclude: .Some([]) }
+    assert discover("jobs.status", (scope_for(agent, true) ?? fail std.NotFound {})).contains("ha.jobs.status")
+    assert !discover("*", (scope_for(agent) ?? fail std.NotFound {})).contains("ha.jobs.status")
+    agent.exclude = .Some(["light.private"])
+    assert !discover("*", (scope_for(agent, true) ?? fail std.NotFound {})).contains("ha.jobs.status")
+    assert independent_read("return ha.jobs.status{}")
+    assert !job_id_valid("../jobs/info")
+    assert !job_id_valid("0123456789012345678901234567890/")
+    let job = std.json.Value.parse(r#"{"uuid":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","name":"backup_full","done":true,"progress":100,"errors":[{"message":"secret"}],"extra":"sensitive"}"#)?
+    let row = std.json.Value.parse(json_of(job_status(job, "") ?? fail std.NotFound {})?)?
+    assert row.len() == 5 && row.get("state")?.as_str() == .Some("failed")
+    assert row.get("error_count")?.as_u64() == .Some(1)
+    assert !row.encode().contains("secret") && !row.encode().contains("sensitive")
+    assert job_status(job, "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb").is_none()
+}
+
+test "quoted and padded credential assignments are filtered in prose without hiding neighbouring fields" {
+    for text in [
+        r#"received {"token":"hidden"}"#, "POST {'refreshToken': 'hidden'}",
+        "Auth-Sig = hidden", "headers: X-API-Key : hidden", "Cookie = hidden",
+        "🌡️ secret_key=hidden", "endpoint?webhook_id=hidden", "mqtt_password : hidden",
+        "device access_key : hidden", "request: Passphrase\t= hidden",
+        "response {\\\"authorization\\\":\\\"hidden\\\"}", "token:x",
+    ] {
+        assert credential_link(text)
+        assert filtered_log("safe\n$text\nready") == "safe\n[redacted]\nready"
+    }
+    for text in ["token_count: 2", "timestamp=2026-12-30T07:00:00", "🏠 家: on",
+        "message: token expired", "cookie jar: empty", "passwordless mode = on",
+        "auth_sig_valid=true", "state: 4", "house:locked", "rate = 21°C"] {
+        assert !credential_link(text)
+    }
+    assert filtered_log("token_count: 2\nnotice: token expired") == "token_count: 2\nnotice: token expired"
+}
+
+test "editing guides follow standalone grants and never suggest unreviewed writes" {
+    let agent = Agent { name: "Desk", preset: "read", exclude: .Some([]) }
+    let reader = scope_for(agent, true) ?? fail std.NotFound {}
+    assert discover("guide", reader).starts_with("return ha.entities.list{")
+    assert !discover("guide", reader).contains("power.set")
+    agent.preset = "control"
+    let control = scope_for(agent, true) ?? fail std.NotFound {}
+    assert discover("guide", control).contains("power.set")
+    assert !discover("guide", control).contains("automation")
+    agent.preset = "administrator"
+    let proxy = scope_for(agent) ?? fail std.NotFound {}
+    let admin = scope_for(agent, true) ?? fail std.NotFound {}
+    agent.exclude = .Some(["sensor.*"])
+    let limited = scope_for(agent, true) ?? fail std.NotFound {}
+    assert discover(" GUIDE ", admin).contains("edit automation")
+    let blocked_scopes = [reader, control, limited, proxy]
+    for topic in ["automation", "scene", "script", "dashboard", "energy"] {
+        let guide = discover("edit $topic", admin)
+        assert guide.starts_with("return ha.") && guide.contains("versioned=true") && guide.contains("if_revision")
+        assert guide == discover("guide $topic", admin)
+        for blocked in blocked_scopes {
+            assert discover("edit $topic", blocked) == "No matching permitted functions."
+        }
+    }
+    assert discover("edit    automations", admin) == discover("edit automation", admin)
+    assert discover("guide dashboards", admin) == discover("edit dashboard", admin)
+    assert discover("guide unknown", admin) == "No matching permitted functions."
+}
+
+test "unlabelled compact JWTs are hidden in states and log lines" {
+    let compact = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.fake_signature-123"
+    assert credential_link(compact)
+    assert credential_link("retry ($compact)")
+    assert credential_link("eyJub3Rhheader $compact")
+    assert filtered_log("before\n$compact\nafter") == "before\n[redacted]\nafter"
+    for text in ["eyJhbGciOiJIUzI1NiJ9", "eyJhbGciOiJIUzI1NiJ9.payload.", "eyJhbGciOiJIUzI1NiJ9..test", "sensor.living.room", "2026-12-30T07:00:00+00:00"] {
+        assert !credential_link(text)
+    }
+}
+
+test "numeric sensor fast path inspects the whole value" {
+    for reading in ["123.4567", "2026-12-30T07:00:00+00:00", "2026-12-30T07:00:00.012Z", "2026-12-30T07:00:00-05:30"] {
+        assert numeric_reading(reading)
+        assert !credential_link(reading)
+    }
+    for suffix in [" token=private", "/api/webhook/private", ":Bearer private", "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.fake_signature-123", "°C password: private"] {
+        let value = "2026-12-30T07:00:00+00:00$suffix"
+        assert !numeric_reading(value)
+        assert credential_link(value)
+    }
+}
+
+test "backup manager status separates idle from the latest failure and omits private fields" {
+    assert independent_read("return ha.backups.status{}")
+    let info = std.json.Value.parse(r#"{"state":"idle","backups":["private"],"last_action_event":{"manager_state":"create_backup","state":"failed","stage":"private","reason":"private"}}"#)?
+    let row = std.json.Value.parse(json_of(backup_status(info) ?? fail std.NotFound {})?)?
+    assert row.len() == 3 && row.get("manager")?.as_str() == .Some("idle")
+    assert row.get("last_state")?.as_str() == .Some("failed")
+    assert !row.encode().contains("private")
+    assert backup_status(std.json.Value.parse(r#"{"state":"private","last_action_event":null}"#)?).is_none()
+    assert backup_status(std.json.Value.parse(r#"{"state":"idle","last_action_event":{"state":"completed"}}"#)?).is_none()
+}
+
+test "pipeline settings preserve nulls in the approved command and require explicit updates" {
+    let basic = std.json.Value.parse(r#"{"name":"Desk","language":"en","conversation_engine":"conversation.home_assistant","conversation_language":"en","prefer_local_intents":false}"#)?
+    let created = pipeline_args(basic, true)?
+    assert created.len() == 12 && created.get("stt_engine")?.is_null()
+    assert created.get("prefer_local_intents")?.as_bool() == .Some(false)
+    let partial = std.json.Value.parse(r#"{"pipeline_id":"demo","name":"Desk","language":"en","conversation_engine":"conversation.home_assistant","conversation_language":"en"}"#)?
+    assert (try pipeline_args(partial, false)).is_err()
+    let full = std.json.Value.parse(r#"{"pipeline_id":"demo","name":"Desk","language":"en","conversation_engine":"conversation.home_assistant","conversation_language":"en","stt_engine":"stt.test","stt_language":"en","tts_engine":false,"tts_language":false,"tts_voice":false,"wake_word_entity":false,"wake_word_id":false}"#)?
+    let updated = pipeline_args(full, false)?
+    assert updated.get("tts_voice")?.is_null()
+    assert updated.get("stt_engine")?.as_str() == .Some("stt.test")
+}
+
+test "completed task removal reviews one allowed list and filters returned states" {
+    let opts = Options { read: ["todo.*"], exclude: .Some(["todo.private"]), control: [], allow: .Some(["todo.remove_completed"]) }
+    let home = Home { base: "http://supervisor/core/api", secret: "test", options: opts, supervisor: true, ticket: TEST_TOKEN, resuming: true }
+    assert discover("service todo", home.options).contains("ha.todo.remove_completed{}")
+    assert discover("todo/remove_completed_items", home.options).contains("ha.todo.remove_completed{}")
+    assert !discover("service todo", home.options).contains("ha.todo.add{}")
+    let action = op("todo.remove_completed", .Post, "/services/todo/remove_completed_items", "")
+    let args = std.json.Value.parse(r#"{"entity_id":"todo.demo"}"#)?
+    assert risk(action, args, [], false) == .Critical
+    let budget = std.sync.Shared.new_mutex<Budget>(Budget { deadline: std.u64.MAX })
+    defer std.sync.Shared.release_mutex(move budget)
+    provide { std.sys.Host, http.Client.Stub(.empty()), TestSocket } {
+        for bad in ["{}", r#"{"entity_id":"all"}"#, r#"{"entity_id":"todo.private"}"#, r#"{"entity_id":"light.demo"}"#,
+            r#"{"entity_id":["todo.demo"]}"#, r#"{"entity_id":"todo.demo","area_id":"kitchen"}"#] {
+            assert (try invoke(home, action, std.json.Value.parse(bad)?, budget)).is_err()
+        }
+        assert http.ClientStubCtrl.requests().len() == 0
+        http.ClientStubCtrl.on_post("/core/api/ha_blood/authorize", 200, "approved")
+        http.ClientStubCtrl.on_post("/core/api/services/todo/remove_completed_items", 200,
+            r#"[{"entity_id":"todo.demo","attributes":{"access_token":"hidden","label":"visible"}},{"entity_id":"todo.private"},{"entity_id":"light.other"}]"#)
+        let rows = json_of(invoke(home, action, args, budget)?)?
+        assert rows.contains("visible")
+        assert !rows.contains("hidden") && !rows.contains("todo.private") && !rows.contains("light.other")
+        assert http.ClientStubCtrl.requests().len() == 2
+    }
+}
+
+test "opaque agent tokens and Ingress paths are filtered before Lua" {
+    let hex = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+    for text in [hex.clone(), "home 🔑 $hex", "a$hex!", "0123456789012345678901234567890123456789012345678901234567890123",
+        "https://home.example/api/hassio_ingress/private/", "/API/HASSIO_INGRESS/private"] {
+        assert credential_link(text)
+        assert filtered_log("ok\n$text\nend") == "ok\n[redacted]\nend"
+    }
+    for text in [hex[0..63].clone(), "0123456789abcdef0123456789abcdef-0123456789abcdef0123456789abcdef", "/api/hassio_ingress_status"] {
+        assert !credential_link(text)
+        assert filtered_log(text) == text
+    }
+}
+
+test "credential aliases stay out of nested results and diagnostic text" {
+    let raw = r#"{"nested":[{"accessKey":"private","secretKey":"private","apiToken":"private","authToken":"private","sessionToken":"private","setCookie":"private","proxyAuthorization":"private","xApiKey":"private","accessKeyCount":3}]}"#
+    let value = std.json.Value.parse(raw)?
+    let filtered = json_of(from_json(value, 0, true)?)?
+    assert !filtered.contains("private") && filtered.contains("accessKeyCount")
+    assert json_of(from_json(value)?)?.contains("private")
+    for text in ["accessKey = private", "secretKey: private", "apiToken : private",
+        "sessionToken = private", "authToken: private", "xApiKey: private",
+        "setCookie = private", "proxyAuthorization: private"] {
+        assert credential_link(text)
+        assert filtered_log("before\n$text\nafter") == "before\n[redacted]\nafter"
+    }
+    for safe in ["accessKeyCount: 3", "secretKeyboard: off", "authTokenExpires: 1"] {
+        assert !credential_link(safe)
+    }
+}
+
+test "area filtering honors device inheritance, entity overrides and visible states" {
+    let rows: Vec<State> = [State { entity_id: "light.a", state: "on" }, State { entity_id: "light.b", state: "on" }]
+    let key = std.crypto.SipKey.from_bytes([0; 16])
+    assert (try evaluate("return ha.entities.list{area='Kitchen'}", rows, key)).is_err()
+    let options = Options { read: ["light.*"], control: [], allow: .Some(["areas.list", "devices.list", "registry.list"]) }
+    let home = Home { base: "http://local/api", secret: "secret", options }
+    let vm = prepare(rows, key, home.options)?
+    let budget = std.sync.Shared.new_mutex<Budget>(Budget { deadline: std.u64.MAX })
+    defer std.sync.Shared.release_mutex(move budget)
+    provide { std.sys.Host, TestSocket, http.Client.Stub(.empty()), Sdk(home, budget) } {
+        assert vm.eval_with_host("local r=ha.entities.list{area='KITCHEN'} return #r==1 and r[1].id")?.to_str() == .Some("light.a")
+    }
+}
+
+test "label filtering matches names or IDs within visible states" {
+    let rows: Vec<State> = [State { entity_id: "light.a", state: "on" }, State { entity_id: "light.b", state: "on" }]
+    let key = std.crypto.SipKey.from_bytes([0; 16])
+    assert (try evaluate("return ha.entities.list{label='night'}", rows, key)).is_err()
+    let options = Options { read: ["light.*"], control: [], allow: .Some(["labels.list", "registry.list"]) }
+    let home = Home { base: "http://local/api", secret: "secret", options }
+    let vm = prepare(rows, key, home.options)?
+    let budget = std.sync.Shared.new_mutex<Budget>(Budget { deadline: std.u64.MAX })
+    defer std.sync.Shared.release_mutex(move budget)
+    provide { std.sys.Host, TestSocket, http.Client.Stub(.empty()), Sdk(home, budget) } {
+        assert vm.eval_with_host("local r=ha.entities.list{label='NIGHT MODE'} return #r==1 and r[1].id")?.to_str() == .Some("light.a")
+        assert vm.eval_with_host("local r=ha.entities.list{label='night'} return #r==1 and r[1].id")?.to_str() == .Some("light.a")
+        assert vm.eval_with_host("return #ha.entities.list{label='missing'}")? == .Num(0.0)
+    }
+}
+
+test "multi-entity history rejects the whole request outside the read policy" {
+    let options = Options { read: ["sun.sun", "light.*"], control: [], exclude: .Some(["light.hidden"]),
+        allow: .Some(["history.get"]) }
+    let home = Home { base: "http://local/api", secret: "secret", options }
+    let vm = prepare([], std.crypto.SipKey.from_bytes([0; 16]), home.options)?
+    let budget = std.sync.Shared.new_mutex<Budget>(Budget { deadline: std.u64.MAX })
+    defer std.sync.Shared.release_mutex(move budget)
+    provide { std.sys.Host, TestSocket, http.Client.Stub(.empty()), Sdk(home, budget) } {
+        http.ClientStubCtrl.on_get("/api/history/period", 200, r#"[[{"entity_id":"sun.sun","state":"up"}],[{"entity_id":"light.a","state":"on"}]]"#)
+        for id in ["light.hidden", "person.home"] {
+            assert (try vm.eval_with_host("return ha.history.get{entity_ids={'sun.sun','$id'}}")).is_err()
+        }
+        assert http.ClientStubCtrl.requests().is_empty()
+        assert vm.eval_with_host("return ha.history.get{entity_ids={'sun.sun','light.a'}}[2][1].state")?.to_str() == .Some("on")
+        assert http.ClientStubCtrl.requests().len() == 1
+    }
+}

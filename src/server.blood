@@ -1,0 +1,211 @@
+namespace green
+
+// Keep the kernel peer check in the accept path. Native io_uring accept
+// would bypass this layer, so require the Poll path on both listeners.
+priv layer TrustedPeers(ingress: bool): std.sys.Net needs { std.sys.Net, std.os.Libc } {
+    fn native_fd(_fd: std.os.Fd) -> Option<std.sys.NativeSocketFd> { .None }
+    fn accept_nonblocking(listener: std.os.Fd) -> std.os.Fd fails { std.sys.IoError } {
+        let fd = std.sys.Net.accept_nonblocking(listener)?
+        let peer = std.os.peer_addr(fd) ?? 0u32
+        if !trusted(peer, ingress) {
+            std.sys.Net.close_quiet(move fd)
+            fail std.sys.io_of(std.os.ECONNRESET, "untrusted peer")
+        }
+        move fd
+    }
+    ..
+}
+
+// Only the mapped port enters the panel. Supervisor info also contains private settings.
+fn published_port(reply: std.json.Value) -> Option<u64> {
+    if (reply.get("result") ?? return .None).as_str() != .Some("ok") { return .None }
+    let data = reply.get("data") ?? return .None
+    let network = data.get("network") ?? return .None
+    let mapping = network.get("9587/tcp") ?? return .None
+    if mapping is .Null { return .Some(0) }
+    let port = mapping.as_u64() ?? return .None
+    if port == 0 || port > 65535 { return .None }
+    .Some(port)
+}
+
+// Supervisor started enforcing panel_admin for Ingress sessions in 2026.10.2.
+fn enforces_panel_admin(version: str) -> bool {
+    let year = std.text.split_once(version, ".") ?? return false
+    let month = std.text.split_once(year.after, ".") ?? return false
+    if year.before.len() != 4 || month.before.is_empty() || month.before.len() > 2 || month.after.is_empty() { return false }
+    for field in [year.before.clone(), month.before.clone(), month.after.clone()] {
+        for i in 0..field.len() { if !std.text.is_ascii_digit(std.text.byte(field, i)) { return false } }
+    }
+    let y = std.json.decode<u64>(year.before) ?? return false
+    let m = std.json.decode<u64>(std.text.strip_prefix(month.before, "0") ?? month.before) ?? return false
+    let patch = std.json.decode<u64>(month.after) ?? return false
+    m >= 1 && m <= 12 && (y > 2026 || (y == 2026 && (m > 10 || (m == 10 && patch >= 2))))
+}
+
+priv fn admin_supported(secret: str) -> bool needs { http.Client } {
+    let req = http.ClientRequest.get("http://supervisor/supervisor/info")
+        .with_timeout(http.ClientTimeout { total_ms: 3000 }).with_max_response_bytes(524288)
+        .with_options(http.RequestOptions { headers: [("Authorization", "Bearer $secret")] }) ?? return false
+    let response = http.Client.execute(req) ?? return false
+    if !response.is_ok() { return false }
+    let reply = response.json<std.json.Value>() ?? return false
+    if (reply.get("result") ?? return false).as_str() != .Some("ok") { return false }
+    let data = reply.get("data") ?? return false
+    enforces_panel_admin((data.get("version") ?? return false).as_str() ?? return false)
+}
+
+priv fn panel_port(secret: str) -> str needs { http.Client } {
+    let req = http.ClientRequest.get("http://supervisor/addons/self/info")
+        .with_timeout(http.ClientTimeout { total_ms: 1000 }).with_max_response_bytes(131072)
+        .with_options(http.RequestOptions { headers: [("Authorization", "Bearer $secret")] }) ?? return "unknown"
+    let response = http.Client.execute(req) ?? return "unknown"
+    if !response.is_ok() { return "unknown" }
+    let port = published_port(response.json<std.json.Value>() ?? return "unknown") ?? return "unknown"
+    "$port"
+}
+
+// Accept only a canonical RFC 1918 address of the connected primary interface.
+// The panel gets this value alone, never the rest of Supervisor's network data.
+fn private_lan(cidr: str) -> Option<str> {
+    let parts = std.text.split_once(cidr, "/") ?? return .None
+    let ip = std.sys.Ipv4Addr.parse(parts.before) ?? return .None
+    let bits = ip.bits()
+    if (bits >> 24) != 10 && (bits >> 20) != 0xac1 && (bits >> 16) != 0xc0a8 { return .None }
+    .Some(ip.text())
+}
+
+fn primary_lan(reply: std.json.Value) -> Option<str> {
+    if (reply.get("result") ?? return .None).as_str() != .Some("ok") { return .None }
+    let data = reply.get("data") ?? return .None
+    let interfaces = data.get("interfaces") ?? return .None
+    let .List { items } = interfaces else { return .None }
+    for i in 0..items.len() {
+        let nic = items[i].clone()
+        if (nic.get("primary") ?? continue).as_bool() != .Some(true) { continue }
+        if (nic.get("enabled") ?? continue).as_bool() != .Some(true) { continue }
+        if (nic.get("connected") ?? continue).as_bool() != .Some(true) { continue }
+        let config = nic.get("ipv4") ?? continue
+        let addresses = config.get("address") ?? continue
+        let .List { items: listed } = addresses else { continue }
+        for j in 0..listed.len() {
+            let entry = listed[j].clone()
+            if private_lan(entry.as_str() ?? continue) is .Some(ip) { return .Some(ip) }
+        }
+    }
+    .None
+}
+
+priv fn panel_lan(secret: str) -> str needs { http.Client } {
+    let req = http.ClientRequest.get("http://supervisor/network/info")
+        .with_timeout(http.ClientTimeout { total_ms: 1000 }).with_max_response_bytes(65536)
+        .with_options(http.RequestOptions { headers: [("Authorization", "Bearer $secret")] }) ?? return ""
+    let response = http.Client.execute(req) ?? return ""
+    if !response.is_ok() { return "" }
+    primary_lan(response.json<std.json.Value>() ?? return "") ?? ""
+}
+
+priv layer Admin(supported: bool, port: str, lan: str, slot: std.sync.Shared<std.sync.Mutex<AgentStore>>, reviews: std.sync.Shared<std.sync.Mutex<Reviews>>): http.App needs { std.sys.Random, std.sys.Fs, std.sys.Clock } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(.Get, "/", 0)?
+        b.add(.Get, "/agents", 1)?
+        b.add(.Post, "/agents", 2)?
+        b.add(.Get, "/pending", 3)?
+        b.add(.Post, "/pending", 4)?
+    }
+    fn handle(mut req: http.Request) -> http.Response {
+        if http.unmatched_response(req) is .Some(answer) { return answer }
+        if !supported { return http.Response.status(503) }
+        if (req.header("X-Remote-User-Id") ?? "").is_empty() { return http.Response.status(403) }
+        if req.route_id() == 0 {
+            let page = try { std.sys.Fs.read_text("/panel.html")? } catch { std.sys.IoError { .. } => return http.Response.status(500), std.Malformed { .. } => return http.Response.status(500) }
+            let network = std.text.replace(page, "__BLOOD_NETWORK__", port)
+            let panel = std.text.replace(network, "__BLOOD_LAN__", lan)
+            return http.Response.ok(move panel).with_content_type("text/html; charset=utf-8").with_header("Cache-Control", "no-store")
+        }
+        if (req.header("X-Blood-Panel") ?? "") != "1" { return http.Response.status(403) }
+        if req.route_id() == 3 {
+            let pending = std.sync.Shared.with_mutex(reviews, { queue => list_pending(queue, std.sys.Clock.now()) })
+            return http.Response.ok(move pending).with_content_type("application/json").with_header("Cache-Control","no-store")
+        }
+        if req.route_id() == 1 {
+            let body = std.sync.Shared.with_mutex(slot, { book => public_agents(book.data) })
+            return http.Response.ok(move body).with_content_type("application/json").with_header("Cache-Control", "no-store")
+        }
+        if (req.header("Content-Type") ?? "") != "application/json" { return http.Response.status(415) }
+        if req.route_id() == 4 {
+            let choice = req.json<Decision>() ?? return http.Response.status(400)
+            let ok = std.sync.Shared.with_mutex(reviews, { mut queue =>
+                decide(mut queue, choice.id, choice.approve, "", "", std.sys.Clock.now())
+            })
+            return http.Response.status(if ok { 204 } else { 409 })
+        }
+        let change = req.json<Change>() ?? return http.Response.status(400)
+        std.sync.Shared.with_mutex(slot, { mut store =>
+            let result = change_agent(mut store.data, change)
+            if result.status == 200 { store.save_after = 0 }
+            move result
+         })
+    }
+}
+
+pub fn main() fails { std.sys.IoError, http.RouteConflict, mcp.Error } {
+    provide { std.sys.Host, std.os.Libc, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let secret = std.sys.Env.var("SUPERVISOR_TOKEN") ?? ""
+        if secret.is_empty() { fail std.sys.io(.Invalid, "Missing Supervisor credential") }
+        let home = Home { native: true, base: "http://supervisor/core/api", secret, options: Options { read: [], control: [] }, supervisor: false }
+        let supervisor = home.secret.clone()
+        let tools = catalog()?
+        let slot = std.sync.Shared.new_mutex<AgentStore>(AgentStore { data: load_agents()? })
+        defer std.sync.Shared.release_mutex(move slot)
+        let reviews = std.sync.Shared.new_mutex<Reviews>(Reviews {})
+        defer std.sync.Shared.release_mutex(move reviews)
+        // Open before forking so the panel worker inherits the signal mask.
+        let signals = std.sys.Signals.open([std.sys.Signal.Term])?
+        defer { signals.close() ?? () }
+        let stop = std.sync.Shared.new_atomic<u32>(0u32)
+        defer std.sync.Shared.release_atomic(move stop)
+        let opts = http.ServeOptions { addr: http.ANY_ADDR, max_conns: 16, tick_ms: .Some(500), config: http.Config { max_body: 16384 } }
+        scope {
+            let admin: std.tasks.Task<(), std.tasks.NoError> = fork {
+                let supported = false
+                let port = "unknown"
+                let lan = ""
+                provide { http.DnsLookup, http.Client.Reactor(http.ClientReactorConfig { allow_private_ips: true, allow_http: true }) } {
+                    supported = admin_supported(supervisor)
+                    port = panel_port(supervisor)
+                    lan = panel_lan(supervisor)
+                }
+                provide { TrustedPeers(true), Admin(supported, port, lan, slot, reviews) } {
+                    let served: Option<()> = try http.serve_with(9585, opts, { _ => if std.sync.Shared.with(stop, { flag => flag.load(.Acquire) }) == 0 { .Continue } else { .Stop } })
+                    std.sync.Shared.with(stop, { flag => flag.store(if served.is_none() { 2u32 } else { 1u32 }, .Release) })
+                }
+            }
+            defer {
+                std.sync.Shared.with(stop, { flag => flag.store(1u32, .Release) })
+                let _ = std.tasks.Task.join<(), std.tasks.NoError>(move admin)
+            }
+            provide { TrustedPeers(false), http.DnsLookup, CoreSocket, http.Client.Reactor(http.ClientReactorConfig { allow_private_ips: true, allow_http: true, max_idle_per_host: 2, max_idle_total: 2, max_conns_per_host: 16 }), Native(home, tools, slot, reviews), Shutdown(stop, slot), http.SseHub.None, http.PipeLane.None, http.WorkerLane.None } {
+                let (server, handle) = http.BoundServer.bind(http.ServerConfig {
+                    addr: opts.addr, port: 9587, max_conns: opts.max_conns, tick_ms: opts.tick_ms,
+                    config: opts.config, drain_ms: 1000u64
+                })?
+                defer handle.release()
+                server.run_on_signals(signals)?
+                if std.sync.Shared.with(stop, { flag => flag.load(.Acquire) }) != 0 {
+                    fail std.sys.io(.Invalid, "HA Blood listener stopped")
+                }
+            }
+        }
+        // Both listeners have stopped. Persist any pending activity before exit.
+        std.sync.Shared.with_mutex(slot, { mut store => flush_activity(mut store, true) })
+    }
+}
+
+// Classify the socket peer only. NAT and userspace proxies can hide the
+// original source. Only an agent token grants MCP access.
+fn trusted(peer: u32, ingress: bool) -> bool {
+    if ingress { return peer == 0xac1e2002u32 }
+    if peer == 0xac1e2002u32 { return false }
+    // RFC 1918, RFC 6598 and the local userspace relay.
+    (peer >> 24) == 10 || (peer >> 20) == 0xac1 || (peer >> 16) == 0xc0a8 || (peer >> 22) == 0x191 || peer == 0x7f000001u32
+}

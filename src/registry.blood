@@ -1,0 +1,315 @@
+namespace green
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+struct Search { query: str }
+
+@derive(Copy, Eq)
+enum Method { App, Calendar, Control, Copies, Delete, Edit, Entity, Event, Fetch, Get, History, Image, Local, Log, Post, Restore, Service, Text, Ws }
+
+struct Op { name: str, method: Method, route: str, help: str }
+
+fn op(name: str, method: Method, route: str, help: str) -> Op {
+    Op { name: name.clone(), method, route: route.clone(), help: help.clone() }
+}
+
+// Routes are fixed by the program. Only the names in this table can be granted.
+fn registry(call: str = "") -> Vec<Op> {
+    // The snapshot planner sees Lua after "ha.", the dispatcher an exact name.
+    // Narrow the candidates for frequent reads. Neither path grants access here.
+    let details = op("entities.details", .Entity, "/states/", "entity_id → state, filtered attributes")
+    if call.starts_with(details.name) { return [move details] }
+    let history = op("history.get", .History, "/history/period", r#"entity_id|entity_ids, start, ["end"] → state"#)
+    if call.starts_with(history.name) { return [move history] }
+    let ops: Vec<Op> = [
+        op("entities.list", .Local, "", "domain (light/switch/fan/sensor), state, query (ID/name), area, label"),
+        op("entities.get", .Local, "", "entity_id → state"),
+        op("entities.overview", .Local, "", "State counts by domain"),
+        op("power.set", .Control, "", "Turn one light/switch/fan on/off. entity_id, power='on'|'off'"),
+        move details,
+        move history,
+        op("calendar.events", .Calendar, "/calendars/", r#"entity_id, start, ["end"] (ISO 8601)"#),
+        op("calendar.create", .Post, "/services/calendar/create_event", "Service calendar/create_event: entity_id, summary, start_date, end_date or *_date_time"),
+        op("calendar.delete", .Ws, "calendar/event/delete", "entity_id, uid, optional recurrence_id, recurrence_range"),
+        op("calendar.update", .Ws, "calendar/event/update", "entity_id, uid, event={summary,dtstart,dtend}, optional recurrence_id"),
+        op("assist.process", .Post, "/conversation/process", "text, optional language, conversation_id and agent_id"),
+        op("system.stats", .Get, "/ha_blood/stats", "Core + Supervisor cpu_percent, memory_usage (RAM bytes), memory_percent"),
+        op("apps.stats", .Get, "/ha_blood/stats/apps", "id=slug or up to 16 running apps. cpu_percent, memory_usage (RAM bytes), memory_percent"),
+        op("jobs.status", .Get, "/jobs/info", "Latest 16 Supervisor jobs or id"),
+        op("system.health", .Ws, "system_health/info", "Initial health report, without pending updates"),
+        op("camera.snapshot", .Image, "/camera_proxy/", "camera.* or image.* entity_id → one allowed image"),
+        op("services.call", .Service, "/services/", "service='domain.action', data={}, return_response (admin). light/switch/fan, brightness, media_player.volume_set, climate.set_temperature"),
+        op("apps.list", .App, "list", "Supervisor app inventory"),
+        op("apps.start", .App, "start", "id=app slug"),
+        op("apps.stop", .App, "stop", "id=app slug"),
+        op("apps.restart", .App, "restart", "id=app slug"),
+        op("apps.update", .App, "update", "id=app slug"),
+        op("apps.install", .App, "install", "id=app slug"),
+        op("apps.uninstall", .App, "uninstall", "id=app slug"),
+        op("apps.configure", .App, "options", "id=app slug, data={options={...}}"),
+        op("hacs.info", .Ws, "marketplace/info", "Marketplace (HACS) status"),
+        op("hacs.list", .Ws, "marketplace/repositories/list", "Optional categories array"),
+        op("hacs.add", .Ws, "marketplace/repositories/add", "repository and category"),
+        op("hacs.get", .Ws, "marketplace/repository/info", "repository_id"),
+        op("hacs.download", .Ws, "marketplace/repository/install", "repository=ID, optional version"),
+        op("hacs.remove", .Ws, "marketplace/repository/uninstall", "repository=ID"),
+        op("radio.zigbee", .Ws, "zha/devices", "ZHA device inventory"),
+        op("radio.groups", .Ws, "zha/groups", "ZHA groups"),
+        op("radio.thread", .Ws, "thread/discover_routers", "Thread border routers"),
+        op("radio.zwave", .Ws, "zwave_js/network_status", "entry_id of Z-Wave JS integration"),
+        op("radio.pair", .Ws, "zha/devices/permit", "Zigbee pairing for duration seconds"),
+        op("radio.reconfigure", .Ws, "zha/devices/reconfigure", "ieee of ZHA device"),
+        op("calendar.list", .Get, "/calendars", "List calendars"),
+        op("services.list", .Get, "/services", "Registered services and fields"),
+        op("system.config", .Get, "/config", "Home Assistant configuration and location"),
+        op("system.components", .Get, "/components", "Loaded integration domains"),
+        op("events.list", .Get, "/events", "Event listener counts"),
+        op("events.fire", .Event, "/events/", "id=event name, data=event object. May trigger automations"),
+        op("templates.render", .Text, "/template", "template and optional variables. Can access all states"),
+        op("logs.get", .Log, "/error_log", "Core error log. Optional query, level='ERROR', limit=latest entries"),
+        op("integrations.list", .Get, "/config/config_entries/entry", "Configuration entries"),
+        op("integrations.remove", .Delete, "/config/config_entries/entry/", "id=entry ID"),
+        op("integrations.start", .Post, "/config/config_entries/flow", "handler and optional advanced options"),
+        op("integrations.submit", .Edit, "/config/config_entries/flow/", "id=flow ID, data=step fields"),
+        op("integrations.options", .Post, "/config/config_entries/options/flow", "handler=entry ID"),
+        op("integrations.configure", .Edit, "/config/config_entries/options/flow/", "id=flow ID, data=step fields"),
+        op("integrations.handlers", .Get, "/config/config_entries/flow_handlers", "Setup flow handlers"),
+        op("integrations.update", .Ws, "config_entries/update", "entry_id and updated fields"),
+        op("integrations.disable", .Ws, "config_entries/disable", "entry_id and disabled_by"),
+        op("registry.get", .Ws, "config/entity_registry/get", "entity_id"),
+        op("registry.list", .Ws, "config/entity_registry/list", "Registered entities, including disabled"),
+        op("registry.update", .Ws, "config/entity_registry/update", "entity_id and fields such as name or area_id"),
+        op("registry.remove", .Ws, "config/entity_registry/remove", "entity_id"),
+        op("devices.list", .Ws, "config/device_registry/list", "Devices including area assignments"),
+        op("devices.update", .Ws, "config/device_registry/update", "device_id and updated fields"),
+        op("devices.remove", .Ws, "config/device_registry/remove", "device_id"),
+        op("dashboards.get", .Ws, "lovelace/config", "Optional url_path, force, path, versioned=true for config + revision"),
+        op("dashboards.save", .Ws, "lovelace/config/save", "Replace config, url_path? if_revision='missing' to create"),
+        op("dashboards.patch", .Ws, "lovelace/config/save", "path={'views',1,'cards',1}, if_revision, optional url_path. op=replace (default), insert or remove (omit value)"),
+        op("dashboards.backups", .Ws, "", "Recovery IDs and saved_ms. Optional url_path"),
+        op("dashboards.restore", .Ws, "lovelace/config/save", "backup, if_revision (or 'missing'), optional url_path"),
+        op("dashboards.clear", .Ws, "lovelace/config/delete", "url_path?, if_revision?"),
+        op("energy.get", .Ws, "energy/get_prefs", "versioned=true for revision"),
+        op("energy.save", .Ws, "energy/save_prefs", "energy_sources or device_consumption. if_revision='missing' to create"),
+        op("energy.backups", .Ws, "", "Recovery IDs and saved_ms"),
+        op("energy.restore", .Ws, "energy/save_prefs", "backup, if_revision"),
+        op("energy.info", .Ws, "energy/info", "Energy capabilities"),
+        op("energy.forecast", .Ws, "energy/solar_forecast", "Solar forecast"),
+        op("traces.list", .Ws, "trace/list", "domain and item_id"),
+        op("traces.get", .Ws, "trace/get", "domain, item_id and run_id"),
+        op("todo.list", .Ws, "todo/item/list", "entity_id → items"),
+        op("todo.add", .Post, "/services/todo/add_item", "entity_id, item, optional due_date"),
+        op("todo.update", .Post, "/services/todo/update_item", "entity_id, item=uid, rename or status=completed|needs_action"),
+        op("todo.remove", .Post, "/services/todo/remove_item", "entity_id, item=uid"),
+        op("todo.remove_completed", .Post, "/services/todo/remove_completed_items", "entity_id of one list"),
+        op("todo.move", .Ws, "todo/item/move", "entity_id, uid and optional previous_uid"),
+        op("themes.list", .Ws, "frontend/get_themes", "Installed themes"),
+        op("backups.list", .Ws, "backup/info", "Backup metadata"),
+        op("backups.status", .Ws, "backup/info", "Manager and latest action"),
+        op("backups.create", .Ws, "backup/generate_with_automatic_settings", "Automatic backup settings"),
+        op("backups.details", .Ws, "backup/details", "backup_id"),
+        op("issues.list", .Ws, "repairs/list_issues", "Repair issues"),
+        op("statistics.list", .Ws, "recorder/list_statistic_ids", "Statistics IDs"),
+        op("statistics.get", .Ws, "recorder/statistics_during_period", "start_time, end_time, statistic_ids, period, types"),
+        op("blueprints.list", .Ws, "blueprint/list", "domain such as automation"),
+        op("blueprints.import", .Ws, "blueprint/import", "url to import"),
+        op("blueprints.save", .Ws, "blueprint/save", "domain, path, yaml"),
+        op("blueprints.delete", .Ws, "blueprint/delete", "domain and path"),
+        op("related.find", .Ws, "search/related", "item_type and item_id"),
+    ]
+    for item in helper_ops() { ops.push(item.clone()) }
+    for (group, route, field) in [
+        ("areas", "config/area_registry", "area_id"), ("floors", "config/floor_registry", "floor_id"),
+        ("labels", "config/label_registry", "label_id"), ("categories", "config/category_registry", "category_id, scope"),
+        ("zones", "zone", "zone_id"), ("pipelines", "assist_pipeline/pipeline", "pipeline_id"),
+        ("dashboards", "lovelace/dashboards", "dashboard_id"), ("resources", "lovelace/resources", "resource_id"),
+    ] {
+        let list = if group == "categories" { "scope" } else { "" }
+        ops.push(op("$group.list", .Ws, "$route/list", list))
+        let create = match group {
+            "categories" => "scope, name, optional icon",
+            "zones" => "name, latitude, longitude",
+            "dashboards" => "title, hyphenated url_path",
+            "resources" => "url, res_type",
+            "pipelines" => "name, language, conversation_engine, conversation_language. Voice fields default off",
+            _ => "name",
+        }
+        ops.push(op("$group.create", .Ws, "$route/create", create))
+        let update = if group == "pipelines" { "pipeline_id, full settings. Use false to clear voice fields" } else { "$field, changes" }
+        ops.push(op("$group.update", .Ws, "$route/update", update))
+        ops.push(op("$group.delete", .Ws, "$route/delete", "$field"))
+    }
+    for domain in ["automation", "scene", "script"] {
+        let path = "/config/$domain/config/"
+        ops.push(op("$domain.get", .Fetch, path, "id without domain, versioned=true"))
+        ops.push(op("$domain.save", .Edit, path, "id, data (replace). if_revision='missing' to create"))
+        ops.push(op("$domain.backups", .Copies, path, "id"))
+        ops.push(op("$domain.restore", .Restore, path, "id, backup, if_revision or 'missing'"))
+        ops.push(op("$domain.delete", .Delete, path, "id, if_revision?"))
+    }
+    for (name, path) in [
+        ("system.restart", "homeassistant/restart"), ("system.reload", "homeassistant/reload_all"),
+        ("themes.set", "frontend/set_theme"), ("themes.reload", "frontend/reload_themes"),
+        ("updates.install", "update/install"), ("updates.skip", "update/skip"), ("updates.reset", "update/clear_skipped"),
+        ("logs.write", "system_log/write"), ("logs.clear", "system_log/clear"),
+        ("groups.set", "group/set"), ("groups.remove", "group/remove"), ("automation.trigger", "automation/trigger"),
+        ("scene.activate", "scene/turn_on"), ("script.run", "script/turn_on"),
+    ] { ops.push(op(name, .Post, "/services/$path", "Service $path")) }
+    ops
+}
+
+fn is_recovery(item: Op) -> bool {
+    item.method == .Copies || item.method == .Restore ||
+        item.name == "dashboards.backups" || item.name == "dashboards.restore" ||
+        item.name == "energy.backups" || item.name == "energy.restore"
+}
+
+fn permitted(item: Op, options: Options) -> bool {
+    if item.method == .Local { return true }
+    if item.method == .App && options.exclude.is_some() { return false }
+    if item.method == .Control {
+        for id in options.control { if !id.starts_with("media_player.") { return true } }
+        return false
+    }
+    if item.method == .Service {
+        if options.allow is .Some(grants) {
+            for grant in grants { if grant.starts_with("service:") { return true } }
+        }
+        return false
+    }
+    if options.allow is .Some(names) {
+        if item.name == "jobs.status" || is_recovery(item) { return contains_name(names, item.name) }
+        for name in names { if name == "*" || name == item.name { return true } }
+    }
+    false
+}
+
+priv fn matches_terms(line: str, terms: Vec<str>) -> bool {
+    for term in terms {
+        if !term.is_empty() && !line.contains(term) { return false }
+    }
+    true
+}
+
+// Normalize common HA terms once per query. Execution still uses exact SDK names.
+priv fn search_term(term: str) -> str {
+    match term {
+        "lights" => "light",
+        "switches" => "switch",
+        "fans" => "fan",
+        "counters" => "counter",
+        "timers" => "timer",
+        "sensors" => "sensor",
+        "automations" => "automation",
+        "scripts" => "script",
+        "scenes" => "scene",
+        "to-do" | "todos" | "to-dos" => "todo",
+        "calendars" => "calendar",
+        "calendar.create_event" => "calendar.create",
+        "add-ons" | "addons" | "add-on" | "addon" => "apps",
+        "light.turn_on" | "light.turn_off" | "switch.turn_on" | "switch.turn_off" |
+        "fan.turn_on" | "fan.turn_off" => "power.set",
+        _ => term.clone(),
+    }
+}
+
+// Return a runnable read, never an executable write. The standalone
+// Administrator grant explicitly includes recovery for each supported group.
+priv fn edit_guide(topic: str, options: Options) -> str {
+    let group = if topic == "dashboard" { "dashboards" } else { topic.clone() }
+    let grants = options.allow ?? []
+    if !contains_name(grants, "*") || !contains_name(grants, "$group.restore") ||
+        !(options.exclude ?? []).is_empty() { return "No matching permitted functions." }
+    let start = "return ha.$group.get{"
+    let guard = "Use the reviewed revision as if_revision. On conflict, read again and reconcile. Never retry unguarded."
+    if group == "dashboards" {
+        return "${start}versioned=true}\nFor a named dashboard include the same url_path on both calls. Use ha.dashboards.patch with a 1-based path and value for a small change. $guard"
+    }
+    if group == "energy" {
+        return "${start}versioned=true}\nUse ha.energy.save with only the lists you intend to replace. Preserve every entry in each list. Empty Lua tables encode as objects. $guard"
+    }
+    if group == "automation" || group == "script" || group == "scene" {
+        return "${start}id='demo',versioned=true}\nReplace demo with the configuration ID, without its domain. Review config before ha.$group.save with the same id and complete data. $guard"
+    }
+    "No matching permitted functions."
+}
+
+// Only after a literal miss. Both hints use local reads available to every preset.
+// Treat an ID as a placeholder, never look it up or reflect it into Lua.
+priv fn discovery_hint(terms: Vec<str>) -> str {
+    let miss = "No matching permitted functions."
+    if terms.len() < 2 { return miss }
+    let read = false
+    let code = false
+    let run = false
+    let id = false
+    for word in terms {
+        let term = std.text.strip_suffix(word, "?") ?? word
+        match term {
+            "the" | "a" | "how" | "do" | "i" | "can" | "please" => continue,
+            "get" | "read" | "show" | "state" | "status" => { read = true },
+            "what" | "is" | "current" | "entity" | "of" | "for" => continue,
+            "run" | "execute" | "custom" | "sandboxed" => { run = true },
+            "lua" | "code" => { code = true },
+            _ => {
+                if id || !entity_id(term) { return miss }
+                id = true
+            },
+        }
+    }
+    if read && id && !code && !run { return "ha.entities.get{} entity_id → state" }
+    if code && !read && !id { return "Use execute with Lua 5.1. Example: return 2 + 2" }
+    miss
+}
+
+fn discover(query: str, options: Options) -> str {
+    let q = std.text.ascii_lower_str(query.trim())
+    // Keep hints inline for small presets. A wildcard grant spans the
+    // whole SDK, so list its names first and expand on request.
+    let all = q.is_empty() || q == "*"
+    let index = q.is_empty() && contains_name(options.allow ?? [], "*")
+    // Bound tokenization of untrusted queries. Long literal searches still work.
+    let terms: Vec<str> = []
+    if !all && q.len() <= 128 {
+        for word in q.split(" ") { if !word.is_empty() { terms.push(search_term(word)) } }
+    } else if !all { terms.push(q.clone()) }
+    if terms.len() == 1 && terms[0] == "guide" {
+        let guide = "return ha.entities.list{domain='light'}\nUse a visible ID. Search access for grants."
+        if permitted(op("power.set", .Control, "", ""), options) {
+            guide.push(" For one light, switch or fan search power.set. Check the result in a new execution.")
+        }
+        let grants = options.allow ?? []
+        if contains_name(grants, "*") && contains_name(grants, "automation.restore") && (options.exclude ?? []).is_empty() {
+            guide.push(" Search edit automation, edit script, edit scene, edit dashboard or edit energy for safe changes.")
+        }
+        return guide
+    }
+    if terms.len() == 2 && (terms[0] == "guide" || terms[0] == "edit") {
+        return edit_guide(terms[1], options)
+    }
+    // Prefer power.set only for an exact supported command with a permitted binding.
+    // Other queries still search general services, including explicit service names.
+    let simple_power = terms.len() == 3 && terms[0] == "turn" &&
+        (terms[1] == "on" || terms[1] == "off") &&
+        (terms[2] == "light" || terms[2] == "switch" || terms[2] == "fan") &&
+        permitted(op("power.set", .Control, "", ""), options)
+    let result = ""
+    for item in registry() {
+        if !permitted(item, options) { continue }
+        if simple_power && item.method == .Service { continue }
+        if item.method == .Service && options.allow is .Some(grants) {
+            for grant in grants {
+                if grant.starts_with("service:") && (all || matches_terms(grant, terms)) { result.push("$grant\n") }
+            }
+        }
+        let name = "ha.${item.name}{}"
+        let line = if index || item.help.is_empty() { "$name\n" } else { "$name ${item.help}\n" }
+        // Keep service routes searchable even when the hint only lists arguments.
+        if all || matches_terms(std.text.ascii_lower_str(line), terms) ||
+            (item.method == .Post && item.route.starts_with("/services/") && matches_terms(item.route, terms)) {
+            result.push(line)
+        }
+    }
+    if result.is_empty() { return discovery_hint(terms) }
+    result
+}

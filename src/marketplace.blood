@@ -1,0 +1,9 @@
+namespace green
+
+// Core 2026.11 built HACS into Core as the Marketplace. SDK names, grants and
+// approvals stay `hacs.*`. Older Core still needs the HACS integration's commands.
+fn legacy_hacs_route(route: str) -> str {
+    if route == "marketplace/repository/install" { return "hacs/repository/download" }
+    if route == "marketplace/repository/uninstall" { return "hacs/repository/remove" }
+    "hacs/${std.text.strip_prefix(route, "marketplace/") ?? route}"
+}

@@ -1,0 +1,152 @@
+namespace green
+
+// Project only numeric samples. Never forward raw Supervisor metadata to Lua.
+@derive(std.Json, Copy)
+struct Sample { cpu_percent: f64, memory_usage: u64, memory_percent: f64 }
+@derive(std.Json)
+struct SampleReply { result: str, data: Sample }
+@derive(std.Json)
+struct AppSummary { slug: str, state: str }
+@derive(std.Json)
+struct AppList { addons: Vec<AppSummary> }
+@derive(std.Json)
+struct ListReply { result: str, data: AppList }
+
+priv fn supervisor_read(secret: str, path: str, limit: u64) -> Option<http.ClientRequest> {
+    let req = http.ClientRequest.get("http://supervisor$path").with_timeout(http.ClientTimeout { total_ms: 3000 })
+        .with_max_response_bytes(limit)
+        .with_options(http.RequestOptions { headers: [("Authorization", "Bearer $secret")] }) ?? return .None
+    .Some(move req)
+}
+
+fn stats_slug(id: str) -> bool {
+    key_part(id) && !id.contains(".") && id != "self"
+}
+
+priv fn running_apps(secret: str) -> Option<Vec<str>> needs { http.Client } {
+    let req = supervisor_read(secret, "/addons", 1_048_576) ?? return .None
+    let response = http.Client.execute(req) ?? return .None
+    if !response.is_ok() { return .None }
+    let reply = response.json<ListReply>() ?? return .None
+    if reply.result != "ok" { return .None }
+    let names: Vec<str> = []
+    for app in reply.data.addons {
+        if app.state != "started" { continue }
+        if names.len() >= 16 || !stats_slug(app.slug) || contains_name(names, app.slug) { return .None }
+        names.push(app.slug.clone())
+    }
+    .Some(move names)
+}
+
+fn native_stats(home: Home, system: bool, args: std.json.Value) -> Option<lua.Value> needs { http.Client } {
+    if !home.native || home.preset != "administrator" || !(home.options.exclude ?? return .None).is_empty() { return .None }
+    let names: Vec<str> = []
+    if system {
+        if args.len() != 0 { return .None }
+        names = ["core", "supervisor"]
+    } else if args.len() == 0 {
+        names = running_apps(home.secret) ?? return .None
+    } else {
+        let slug = field(args, "id") ?? return .None
+        if args.len() != 1 || !stats_slug(slug) { return .None }
+        names.push(move slug)
+    }
+    let requests: Vec<http.ClientRequest> = []
+    for name in names {
+        let path = if system { "/$name/stats" } else { "/addons/$name/stats" }
+        requests.push(supervisor_read(home.secret, path, 16384) ?? return .None)
+    }
+    let replies = http.Client.execute_all(requests.view_of(), 16)
+    if replies.len() != names.len() { return .None }
+    let rows: Vec<lua.Entry> = []
+    for i in 0..names.len() {
+        let response = match replies[i] { .Ok(value) => value, .Err(_) => return .None }
+        if !response.is_ok() { return .None }
+        let sample = response.json<SampleReply>() ?? return .None
+        if sample.result != "ok" { return .None }
+        let data = std.json.Value.parse(std.json.encode(sample.data)) ?? return .None
+        let row = from_json(data) ?? return .None
+        if args.len() != 0 { return .Some(move row) }
+        rows.push(lua.Entry { key: lua.Value.from_str(names[i]), value: move row })
+    }
+    .Some(.Table(move rows))
+}
+
+// Only expose a bounded snapshot. Job references, errors, extra data and
+// child trees can contain private configuration and are never returned.
+@derive(std.Json)
+struct JobStatus { id: str, name: str, state: str, progress: f64, error_count: u64 }
+
+fn job_id_valid(id: str) -> bool {
+    if id.len() != 32 { return false }
+    for i in 0..id.len() {
+        if !std.text.is_ascii_hexdigit(std.text.byte(id, i)) { return false }
+    }
+    true
+}
+
+fn job_status(job: std.json.Value, requested: str) -> Option<lua.Value> {
+    let id = field(job, "uuid") ?? return .None
+    if !job_id_valid(id) || (!requested.is_empty() && id != requested) { return .None }
+    let name = field(job, "name") ?? ""
+    let progress = (job.get_view("progress") ?? return .None).as_f64() ?? return .None
+    let errors = job.get_view("errors") ?? return .None
+    if progress < 0.0 || progress > 100.0 || !errors.is_array() { return .None }
+    let done = job.get_view("done") ?? return .None
+    let state = if done.is_null() { "pending" } else if !(done.as_bool() ?? return .None) { "running" }
+        else if errors.len() > 0 { "failed" } else { "completed" }
+    let row = JobStatus { id, name: if key_part(name) { name.clone() } else { "" }, state, progress, error_count: errors.len() }
+    let data = std.json.Value.parse(std.json.encode(row)) ?? return .None
+    .Some(from_json(data) ?? return .None)
+}
+
+fn native_jobs(home: Home, args: std.json.Value) -> Option<lua.Value> needs { http.Client } {
+    if !home.native || home.preset != "administrator" || !(home.options.exclude ?? return .None).is_empty() { return .None }
+    let id = ""
+    if args.len() != 0 {
+        id = field(args, "id") ?? return .None
+        if args.len() != 1 || !job_id_valid(id) { return .None }
+        id = std.text.ascii_lower_str(id)
+    }
+    let path = if id.is_empty() { "/jobs/info" } else { "/jobs/$id" }
+    let req = supervisor_read(home.secret, path, 1_048_576) ?? return .None
+    let response = http.Client.execute(req) ?? return .None
+    if !response.is_ok() { return .None }
+    let reply = response.json<std.json.Value>() ?? return .None
+    if (field(reply, "result") ?? return .None) != "ok" { return .None }
+    let data = reply.get("data") ?? return .None
+    if !id.is_empty() { return job_status(data, id) }
+    let jobs = data.get("jobs") ?? return .None
+    if !jobs.is_array() { return .None }
+    let rows: Vec<lua.Entry> = []
+    for i in 0..jobs.len() {
+        if i >= 16 { break }
+        let row = job_status(jobs.at(i) ?? return .None, "") ?? return .None
+        rows.push(lua.Entry { key: .Num((i + 1).to_f64()), value: move row })
+    }
+    .Some(.Table(move rows))
+}
+
+// Core's manager may already be idle after a failed action. Its event has no
+// job ID. Keep it separate and never return storage names or failure details.
+fn backup_status(info: std.json.Value) -> Option<lua.Value> {
+    let actions: Vec<str> = ["create_backup", "receive_backup", "restore_backup"]
+    let manager = field(info, "state") ?? return .None
+    if manager != "idle" && manager != "blocked" && !contains_name(actions, manager) { return .None }
+    let rows: Vec<lua.Entry> = [lua.Entry { key: lua.Value.from_str("manager"), value: lua.Value.from_str(manager) }]
+    let last = info.get("last_action_event") ?? return .None
+    if last.is_null() { return .Some(.Table(move rows)) }
+    let action = field(last, "manager_state") ?? return .None
+    let state = field(last, "state") ?? return .None
+    if !contains_name(actions, action) ||
+        !contains_name(["in_progress", "completed", "failed", "core_restart"], state) { return .None }
+    rows.push(lua.Entry { key: lua.Value.from_str("last_action"), value: lua.Value.from_str(action) })
+    rows.push(lua.Entry { key: lua.Value.from_str("last_state"), value: lua.Value.from_str(state) })
+    let stage = field(last, "stage") ?? ""
+    if contains_name(["addon_repositories", "addons", "await_addon_restarts", "docker_config", "cleaning_up",
+        "finishing_file", "folders", "home_assistant", "upload_to_agents", "receive_file",
+        "await_home_assistant_restart", "check_home_assistant", "download_from_agent", "remove_delta_addons"], stage) {
+        rows.push(lua.Entry { key: lua.Value.from_str("last_stage"), value: lua.Value.from_str(stage) })
+    }
+    .Some(.Table(move rows))
+}

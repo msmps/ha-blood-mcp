@@ -1,0 +1,139 @@
+namespace green
+
+// All new WebSocket commands default to protected. Only known reads skip review.
+fn is_read(item: Op) -> bool {
+    if item.method == .Ws {
+        for name in [
+            "system.health", "hacs.info", "hacs.list", "hacs.get", "radio.zigbee",
+            "radio.groups", "radio.thread", "radio.zwave", "registry.get", "registry.list",
+            "devices.list", "dashboards.get", "dashboards.backups", "energy.get", "energy.backups", "energy.info", "energy.forecast",
+            "traces.list", "traces.get", "todo.list", "themes.list", "backups.list",
+            "backups.status", "backups.details", "issues.list", "statistics.list", "statistics.get",
+            "blueprints.list", "related.find", "areas.list", "floors.list", "labels.list",
+            "categories.list", "zones.list", "pipelines.list", "dashboards.list", "resources.list",
+            "input_boolean.list", "input_number.list", "input_select.list", "input_text.list", "input_datetime.list",
+            "counter.list", "timer.list",
+        ] { if item.name == name { return true } }
+        return false
+    }
+    return (item.method == .App && item.route == "list") || item.method == .Get ||
+        item.method == .Log || item.method == .Copies || item.method == .Fetch || item.method == .Entity ||
+        item.method == .Image || item.method == .History || item.method == .Calendar || item.method == .Local
+}
+
+@derive(Copy, Eq)
+enum Risk { Routine, Elevated, Critical, Forbidden }
+
+// Service permission was checked in invoke. Only one exact, controlled target
+// with a known payload can additionally qualify for prompt-free dispatch.
+fn simple_control(service: str, data: std.json.Value, devices: Vec<str>, fahrenheit: bool = false) -> bool {
+    let id = field(data, "entity_id") ?? return false
+    if !entity_id(id) || !visible(id, devices) { return false }
+    if service == "climate.set_temperature" && id.starts_with("climate.") && data.len() == 2 {
+        let temp = (data.get_view("temperature") ?? return false).as_f64() ?? return false
+        if fahrenheit { return temp >= 61.0 && temp <= 79.0 }
+        return temp >= 16.0 && temp <= 26.0
+    }
+    if service == "media_player.volume_set" && id.starts_with("media_player.") && data.len() == 2 {
+        let level = (data.get_view("volume_level") ?? return false).as_f64() ?? return false
+        return level >= 0.0 && level <= 1.0
+    }
+    if !writable(id, devices) { return false }
+    let domain = id.split(".").get(0) ?? return false
+    if data.len() == 1 { return service == "$domain.turn_on" || service == "$domain.turn_off" }
+    if service != "light.turn_on" || domain != "light" || data.len() != 2 { return false }
+    if data.get_view("brightness") is .Some(v) {
+        let n = v.as_i64() ?? return false
+        return n >= 0 && n <= 255
+    }
+    let pct = (data.get_view("brightness_pct") ?? return false).as_i64() ?? return false
+    pct >= 0 && pct <= 100
+}
+
+priv fn risk(item: Op, args: std.json.Value, devices: Vec<str>, confirm: bool, fahrenheit: bool = false, legacy: bool = false) -> Risk {
+    let control = if confirm { Risk.Elevated } else { Risk.Routine }
+    if item.method == .Control {
+        let id = field(args, "entity_id") ?? ""
+        if legacy && id.starts_with("switch.") && contains_name(devices, "switch.*") { return .Critical }
+        return control
+    }
+    if item.method == .Service {
+        let service = field(args, "service") ?? return .Forbidden
+        if service.starts_with("ha_blood.") || service.starts_with("hassio.") ||
+            service.starts_with("auth.") { return .Forbidden }
+        let data = args.get_view("data") ?? return .Forbidden
+        if legacy && service.starts_with("switch.") && contains_name(devices, "switch.*") { return .Critical }
+        if args.len() == 2 && simple_control(service, data, devices, fahrenheit) { return control }
+        return .Critical
+    }
+    if item.method == .App {
+        if item.route == "info" { return .Forbidden }
+        if item.route != "list" {
+            let id = field(args, "id") ?? return .Forbidden
+            if id == "self" || id == "ha_blood" || id.ends_with("_ha_blood") { return .Forbidden }
+        }
+    }
+    if item.method == .Event {
+        let id = field(args, "id") ?? return .Forbidden
+        if id.starts_with("ha_blood") { return .Forbidden }
+    }
+    if is_read(item) { return .Routine }
+    for name in [
+        "calendar.create", "calendar.update",
+        "todo.add", "todo.update", "todo.move", "labels.create", "labels.update",
+        "areas.create", "areas.update", "floors.create", "floors.update",
+    ] { if item.name == name { return .Elevated } }
+    .Critical
+}
+
+// Captured after SDK validation. Only a trusted host can supply a decision.
+@derive(std.Eq, std.Json)
+struct Proposal {
+    risk: str, operation: str, arguments: str
+    @std.Json(omit_empty: true) temperature_unit: Option<str> = .None
+}
+
+fn authorize(home: Home, item: Op, args: std.json.Value, budget: std.sync.Shared<std.sync.Mutex<Budget>>, unit: Option<str> = .None)
+    -> bool needs { http.Client } fails { lua.Error } {
+    let level = risk(item, args, home.options.control, home.confirm_controls, if unit is .Some(value) { value == "°F" } else { home.fahrenheit }, !home.native)
+    if level == .Forbidden { fail lua.Error.host("Forbidden by HA Blood") }
+    if level == .Routine {
+        if item.method != .Control && item.method != .Service { return false }
+        if home.resuming || std.sync.Shared.with_mutex(budget, { b => b.review }) {
+            fail lua.Error.host("Keep routine controls separate from protected writes")
+        }
+        return true
+    }
+    let first = std.sync.Shared.with_mutex(budget, { mut b =>
+        if b.review || b.dirty { return false }
+        b.review = true
+        true
+    })
+    if !first { fail lua.Error.host("Use one protected write per execute call") }
+    let label = if level == .Elevated { "elevated" } else { "critical" }
+    if home.native {
+        let action = Proposal { risk: label.clone(), operation: item.name.clone(), arguments: args.encode(), temperature_unit: unit.clone() }
+        if action.arguments.len() > 16384 { fail lua.Error.host("Approval exceeds 16 KiB") }
+        if home.resuming {
+            if home.approved is .Some(expected) && expected == action {
+                std.sync.Shared.with_mutex(budget, { mut b => b.consumed = true })
+                return true
+            }
+            fail lua.Error.host("Action changed after review")
+        }
+        std.sync.Shared.with_mutex(budget, { mut b => b.proposal = .Some(action.clone()) })
+        fail lua.Error.host("Awaiting review")
+    }
+    // The Core integration uses a private one-use ticket instead.
+    if !home.supervisor || home.ticket.len() != 64 {
+        fail lua.Error.host("Protected write requires the Home Assistant approvals panel")
+    }
+    let body = "{\"risk\":\"$label\",\"ticket\":${std.json.encode(home.ticket)},\"operation\":${std.json.encode(item.name)},\"args\":${args.encode()}}"
+    if body.len() > 16384 { fail lua.Error.host("Approval exceeds 16 KiB") }
+    let req = http.ClientRequest.post("${home.base}/ha_blood/authorize").with_text_body(body)
+    let response = request(home, move req) ?? fail lua.Error.host("Approval required or denied")
+    if !home.resuming || (response.text() ?? "") != "approved" {
+        fail lua.Error.host("Action was not approved")
+    }
+    true
+}
