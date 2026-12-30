@@ -1,4 +1,4 @@
-namespace green
+namespace hablood
 
 // Store only server-selected labels. No request text, arguments or results.
 @derive(std.Json)

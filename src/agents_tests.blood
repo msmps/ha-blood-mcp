@@ -1,4 +1,4 @@
-namespace green
+namespace hablood
 
 test "standalone credentials reject malformed or ambiguous policy" {
     let grant = Profile { name: "Office", preset: "read", exclude: ["sensor.*", "light.desk"] }

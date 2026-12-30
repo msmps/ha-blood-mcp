@@ -1,4 +1,4 @@
-namespace green
+namespace hablood
 
 test "service response is opt-in, approved, filtered and unavailable with exclusions" {
     let options = Options { read: ["*"], control: [], allow: .Some(["*", "service:*"]) }

@@ -1,8 +1,8 @@
 Package {
     ffi: .Some { value: Ffi { symbols: [] } }
     name: "ha-blood"
-    version: "0.13.2"
-    entry: "green.main"
+    version: "0.13.3"
+    entry: "hablood.main"
     src: "src"
     deps: [
         Dep { name: "mcp", source: .Blood, caps: [] }

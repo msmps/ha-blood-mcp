@@ -1,4 +1,4 @@
-namespace green
+namespace hablood
 
 priv fn prepare(rows: Vec<State>, key: std.crypto.SipKey, options: Options) -> lua.Vm fails { lua.Error } {
     fresh_vm(rows, key, compile_sdk(options)?)?
@@ -46,7 +46,7 @@ test "authenticated MCP session filters states, gates writes and invalidates the
     let options = Options { read: ["light.*"], control: ["light.desk"] }
     let home = Home { base: "http://local/api", secret: "upstream", options }
     let tools = catalog()?
-    provide { std.sys.Host, http.DnsLookup, CoreSocket, TestCredentials, http.Client.Stub(.empty()), Green(home, tools) } {
+    provide { std.sys.Host, http.DnsLookup, CoreSocket, TestCredentials, http.Client.Stub(.empty()), McpServer(home, tools) } {
         http.ClientStubCtrl.on_get("/api/states", 200, r#"[{"entity_id":"light.desk","state":"on","attributes":{"secret":"private"}},{"entity_id":"person.home","state":"away"}]"#)
         http.ClientStubCtrl.on_post("/api/services/light/turn_off", 200, "[]")
         assert http.call_req(http.TestReq.post("/mcp")).status == 401

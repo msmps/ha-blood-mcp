@@ -1,4 +1,4 @@
-namespace green
+namespace hablood
 
 // Optional arguments for history.get and logs.get. Without them both keep
 // their earlier requests and results.
